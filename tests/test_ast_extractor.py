@@ -10,8 +10,28 @@ def make_py_file(tmp_path, name, content):
 
 # --- Tests de extracción básica (ANLS-01, ANLS-02) ---
 
-def test_extract_functions_from_calculadora():
-    result = extract(["calculadora.py"], "examples")
+# Fixture propio: copia de examples/calculadora.py (el repo de ejemplo ya no
+# está versionado), para que estos tests no dependan del working tree.
+_CALCULADORA = (
+    "def sumar(a, b):\n    return a + b\n\n\n"
+    "def restar(a, b):\n    return a - b\n\n\n"
+    "def multiplicar(a, b):\n    return a * b\n\n\n"
+    "def dividir(dividendo, divisor):\n"
+    "    if divisor == 0:\n"
+    "        raise ValueError(\"El divisor no puede ser cero.\")\n"
+    "    return dividendo / divisor\n\n\n"
+    "def potencia(base, exponente):\n    return base ** exponente\n"
+)
+
+
+@pytest.fixture
+def calculadora_repo(tmp_path):
+    (tmp_path / "calculadora.py").write_text(_CALCULADORA)
+    return str(tmp_path)
+
+
+def test_extract_functions_from_calculadora(calculadora_repo):
+    result = extract(["calculadora.py"], calculadora_repo)
     funcs = result["calculadora.py"]["functions"]
     names = [f["name"] for f in funcs]
     assert "sumar" in names
@@ -22,8 +42,8 @@ def test_extract_functions_from_calculadora():
     assert len(funcs) == 5
 
 
-def test_extract_function_params():
-    result = extract(["calculadora.py"], "examples")
+def test_extract_function_params(calculadora_repo):
+    result = extract(["calculadora.py"], calculadora_repo)
     funcs = result["calculadora.py"]["functions"]
     sumar = next(f for f in funcs if f["name"] == "sumar")
     assert sumar["params"] == ["a", "b"]
