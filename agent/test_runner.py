@@ -271,6 +271,14 @@ def _parse_surefire_reports(reports_dir: Path) -> dict:
     return results
 
 
+_ANSI_PAT = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def strip_ansi(text: str) -> str:
+    """Quita los códigos de color ANSI que Jest puede incluir en los mensajes."""
+    return _ANSI_PAT.sub("", text)
+
+
 def _parse_jest_output(stdout: str) -> dict:
     """
     Parsea el JSON de `jest --json` y devuelve {test_id: {status, traceback}}.
@@ -283,6 +291,12 @@ def _parse_jest_output(stdout: str) -> dict:
     nombre completo se repite dentro del archivo, se agrega ' [2]', ' [3]'...
     para que no se pisen. Cada entrada guarda tambien 'js_file' (ruta),
     'js_titles' (describe... + titulo) y 'js_occurrence' (1, 2, ...).
+
+    Si un archivo no llega a ejecutar ningun test (p. ej. 'Cannot find module'
+    o un error de sintaxis), Jest devuelve la suite fallida sin assertionResults:
+    se registra una entrada con la ruta del archivo como id (sin '::'), status
+    'error' y el mensaje de la suite como traceback, igual que los errores de
+    coleccion de pytest.
     """
     json_start = stdout.find('{')
     if json_start == -1:
@@ -302,8 +316,17 @@ def _parse_jest_output(stdout: str) -> dict:
         except ValueError:
             rel_path = abs_file
 
+        assertions = suite.get("assertionResults", [])
+        if not assertions and suite.get("status") == "failed":
+            results[rel_path] = {
+                "status": "error",
+                "traceback": strip_ansi(suite.get("message") or "") or None,
+                "js_file": rel_path,
+            }
+            continue
+
         seen: dict[str, int] = {}
-        for test in suite.get("assertionResults", []):
+        for test in assertions:
             title = test.get("title", "unknown")
             titles = list(test.get("ancestorTitles") or []) + [title]
             full_name = " > ".join(titles)
@@ -312,7 +335,7 @@ def _parse_jest_output(stdout: str) -> dict:
             status_raw = test.get("status", "failed")
             status = "passed" if status_raw == "passed" else "failed"
             failure_msgs = test.get("failureMessages", [])
-            traceback = "\n".join(failure_msgs) if failure_msgs else None
+            traceback = strip_ansi("\n".join(failure_msgs)) if failure_msgs else None
             test_id = f"{rel_path}::{full_name}"
             if occurrence > 1:
                 test_id += f" [{occurrence}]"

@@ -182,17 +182,42 @@ def reason_label(info: dict) -> str:
     return REASON_LABELS.get(reason, reason)
 
 
+_STACK_FRAME_PAT = re.compile(r"^\s*at\s+\S")
+_JEST_EXPECT_HEAD = re.compile(r"^(?:Error:\s*)?(expect\(.*)$")
+
+
 def _last_traceback_line(traceback: str | None) -> str:
     """
-    Extrae la ultima linea no vacia de un traceback.
+    Resume un traceback en una linea para el reporte.
+
+    - Python / JUnit: la ultima linea no vacia (comportamiento original).
+    - Jest: se descartan los frames del stack ('    at ...'). Si es una
+      asercion expect(...), se muestra la cabecera con Expected/Received;
+      si la suite no pudo correr, la primera linea del motivo
+      ('Cannot find module ...', 'SyntaxError: ...').
 
     Args:
         traceback: Texto completo del traceback, o None.
 
     Returns:
-        Ultima linea no vacia del traceback, o 'sin mensaje de error' si no hay contenido.
+        Linea resumen, o 'sin mensaje de error' si no hay contenido.
     """
     if not traceback:
         return "sin mensaje de error"
-    lines = [l for l in traceback.strip().splitlines() if l.strip()]
-    return lines[-1] if lines else "sin mensaje de error"
+    lines = [
+        l.strip() for l in traceback.strip().splitlines()
+        if l.strip() and not _STACK_FRAME_PAT.match(l)
+    ]
+    if not lines:
+        return "sin mensaje de error"
+
+    head = next((m.group(1) for l in lines if (m := _JEST_EXPECT_HEAD.match(l))), None)
+    if head:
+        details = [l for l in lines if l.startswith(("Expected", "Received"))]
+        return " — ".join([head] + details[:2])
+
+    for i, line in enumerate(lines):
+        if "Test suite failed to run" in line and i + 1 < len(lines):
+            return lines[i + 1]
+
+    return lines[-1]

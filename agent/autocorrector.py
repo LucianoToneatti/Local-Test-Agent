@@ -32,11 +32,21 @@ _MAX_AUTOCORRECT = 30
 #                       se invierte si el traceback muestra que la llamada está a la derecha)
 #   "actual_first"   -> grupo 1 = obtenido, grupo 2 = esperado
 #   "expected_first" -> grupo 1 = esperado, grupo 2 = obtenido
+_JEST_EXPECTED_RECEIVED = re.compile(
+    r'^\s*Expected:\s*(?!not\s)(\S.*?)\s*\n\s*Received:\s*(\S.*?)\s*$', re.MULTILINE
+)
+
 _ASSERT_VALUE_PATTERNS = [
     # pytest línea de detalle: "E       assert 12 == 11"
     (re.compile(r'^E\s+assert\s+(.+?)\s*==\s*(.+)$', re.MULTILINE), "pytest_assert"),
     # pytest inline: "AssertionError: assert 4 == 5"
     (re.compile(r'AssertionError:\s*assert\s+(.+?)\s*==\s*(.+)', re.IGNORECASE), "pytest_assert"),
+    # pytest con 'is' entre literales: "E       assert False is True"
+    (re.compile(r'^E\s+assert\s+(True|False|None)\s+is\s+(True|False|None)\s*$', re.MULTILINE), "pytest_assert"),
+    (re.compile(r'AssertionError:\s*assert\s+(True|False|None)\s+is\s+(True|False|None)\b'), "pytest_assert"),
+    # Jest (toBe, toEqual con valores simples, toBeCloseTo): "Expected: 3" + "Received: 2".
+    # Se excluye ".not" ("Expected: not 3"), que no tiene un valor esperado concreto.
+    (_JEST_EXPECTED_RECEIVED, "expected_first"),
     # JUnit assertEquals(expected, actual): "expected: <4> but was: <5>"
     (re.compile(r'expected:\s*<([^>]+)>\s*but was:\s*<([^>]+)>', re.IGNORECASE), "expected_first"),
     # pytest approx: "Obtained: 50.0" + "Expected: 25.0"
@@ -116,7 +126,8 @@ def autocorrect(results: dict, repo_path: str, client=None) -> dict:
     return final
 
 
-_IMPORT_ERROR_PAT = re.compile(r'\b(ModuleNotFoundError|ImportError)\b')
+# Python: ModuleNotFoundError / ImportError. Jest: "Cannot find module 'x' from 'y'".
+_IMPORT_ERROR_PAT = re.compile(r'\b(ModuleNotFoundError|ImportError)\b|Cannot find module\b')
 
 _JUNIT_ASSERT_PAT = re.compile(r'expected:\s*<[^>]+>\s*but was:\s*<[^>]+>', re.IGNORECASE)
 
@@ -132,15 +143,17 @@ def _classify_error(traceback: str | None) -> str:
     Clasifica el error como 'posible_bug' o 'corregible'.
 
     Es 'posible_bug' cuando el traceback indica una discrepancia de valores
-    concreta (expected ≠ actual): bien por AssertionError con valores extraíbles,
-    bien por el formato JUnit 'expected: <X> but was: <Y>'.
+    concreta (expected ≠ actual): AssertionError de pytest con valores extraíbles
+    (incluye 'assert False is True'), el formato JUnit 'expected: <X> but was: <Y>'
+    o el formato Jest 'Expected: X / Received: Y'.
     Cualquier otro error (NameError, TypeError, ImportError, etc.) es 'corregible'.
     """
     if not traceback:
         return "corregible"
     has_assert = "AssertionError" in traceback
     has_junit = bool(_JUNIT_ASSERT_PAT.search(traceback))
-    if not has_assert and not has_junit:
+    has_jest = bool(_JEST_EXPECTED_RECEIVED.search(traceback))
+    if not has_assert and not has_junit and not has_jest:
         return "corregible"
     expected, actual = _extract_assert_values(traceback)
     if expected is not None and actual is not None and expected != actual:

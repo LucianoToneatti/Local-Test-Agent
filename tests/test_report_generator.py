@@ -388,3 +388,31 @@ def test_generate_lists_discarded_files(tmp_path, monkeypatch):
     content = out.read_text()
     assert "## Archivos de test descartados" in content
     assert "- `unit/test_x.py`: no contiene ningún test" in content
+
+
+# ---------------------------------------------------------------------------
+# HU-20: resumen de una línea para mensajes de Jest (sin frames del stack)
+# ---------------------------------------------------------------------------
+
+def test_last_traceback_line_jest_expect_shows_expected_received():
+    tb = ("Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: 3\nReceived: 2\n"
+          "    at Object.toBe (/x/a.test.js:2:45)\n    at runTest (/n/jest-runner/build/runTest.js:444:34)")
+    assert _last_traceback_line(tb) == (
+        "expect(received).toBe(expected) // Object.is equality — Expected: 3 — Received: 2"
+    )
+
+
+def test_last_traceback_line_jest_type_error_skips_stack():
+    tb = "TypeError: t.match is not a function\n    at Object.match (/x/a.test.js:9:44)\n    at runTest (/n/r.js:1:1)"
+    assert _last_traceback_line(tb) == "TypeError: t.match is not a function"
+
+
+def test_last_traceback_line_jest_suite_failed_to_run():
+    tb = ("  ● Test suite failed to run\n\n    Cannot find module 'lodash' from 'repo/util.js'\n\n"
+          "    > 1 | const _ = require('lodash');\n      at Resolver._throwModNotFoundError (/n/r.js:1:1)")
+    assert _last_traceback_line(tb) == "Cannot find module 'lodash' from 'repo/util.js'"
+
+
+def test_last_traceback_line_python_unchanged():
+    tb = "E       assert 4 == 5\n\ntests/test_x.py:3: AssertionError"
+    assert _last_traceback_line(tb) == "tests/test_x.py:3: AssertionError"

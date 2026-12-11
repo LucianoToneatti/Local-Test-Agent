@@ -588,3 +588,38 @@ def test_parse_jest_output_repeated_name_in_same_file_gets_suffix(monkeypatch, t
     assert list(result) == ["x.test.js::dup", "x.test.js::dup [2]", "x.test.js::dup [3]"]
     assert result["x.test.js::dup [2]"]["status"] == "failed"
     assert result["x.test.js::dup [2]"]["js_occurrence"] == 2
+
+
+# ---------------------------------------------------------------------------
+# HU-20: suites JS que no llegan a correr (Cannot find module) y ANSI
+# ---------------------------------------------------------------------------
+
+def test_parse_jest_output_suite_without_tests_is_registered(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    data = {"testResults": [{
+        "name": str(tmp_path / "unit" / "falta.test.js"),
+        "status": "failed",
+        "message": "  ● Test suite failed to run\n\n    Cannot find module 'x' from 'falta.test.js'\n",
+        "assertionResults": [],
+    }]}
+    result = _parse_jest_output(json.dumps(data))
+    assert result["unit/falta.test.js"]["status"] == "error"
+    assert "Cannot find module 'x'" in result["unit/falta.test.js"]["traceback"]
+
+
+def test_parse_jest_output_passing_suite_without_tests_is_ignored(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    data = {"testResults": [{"name": str(tmp_path / "a.test.js"), "status": "passed",
+                             "message": "", "assertionResults": []}]}
+    assert _parse_jest_output(json.dumps(data)) == {}
+
+
+def test_parse_jest_output_strips_ansi(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    msg = "Error: expect(received).toBe(expected)\n\nExpected: \x1b[32m3\x1b[39m\nReceived: \x1b[31m2\x1b[39m"
+    data = {"testResults": [{"name": str(tmp_path / "a.test.js"), "status": "failed", "message": "",
+                             "assertionResults": [{"title": "t", "status": "failed", "ancestorTitles": [],
+                                                   "failureMessages": [msg]}]}]}
+    tb = _parse_jest_output(json.dumps(data))["a.test.js::t"]["traceback"]
+    assert "\x1b" not in tb
+    assert "Expected: 3\nReceived: 2" in tb

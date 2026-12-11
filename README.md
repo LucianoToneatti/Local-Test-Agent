@@ -36,7 +36,7 @@ Automatic unit and integration test generation agent for **Python, JavaScript/Ty
 - **Local-first:** runs with Ollama on your machine, without exposing code to external services
 - **Optional cloud:** Groq support with the same commands, much faster
 - **Auto-fix:** failing tests are resent to the LLM with the traceback; up to 3 attempts per test
-- **Bug diagnosis:** distinguishes between a fixable test error and a possible real bug in the code
+- **Bug diagnosis:** distinguishes between a fixable test error and a possible real bug in the code. A failure is a *possible bug* (not sent to the LLM) when it shows a concrete expected-vs-actual mismatch: pytest `assert A == B` or `assert <literal> is <literal>` (e.g. `assert False is True`), JUnit `expected: <X> but was: <Y>`, or Jest `Expected: X / Received: Y`. Import errors (`ModuleNotFoundError`/`ImportError`, Jest `Cannot find module`, including test files that fail to load) are reported as such without calling the LLM.
 - **Coverage:** Python (pytest-cov), JavaScript/TypeScript (Jest V8), Java (JaCoCo 0.8.13)
 
 ---

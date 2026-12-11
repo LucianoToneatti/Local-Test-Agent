@@ -474,3 +474,94 @@ def test_exhausted_attempts_reason(tmp_path):
     final = autocorrect({test_id: _failing("NameError: q")}, str(tmp_path), client=client)
     assert final[test_id]["reason"] == "intentos_agotados"
     assert len(final[test_id]["attempts"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# HU-20: diagnóstico JS (Expected/Received de Jest, Cannot find module) y
+#        pytest 'assert <literal> is <literal>'. Mensajes reales de Jest 29.7.
+# ---------------------------------------------------------------------------
+
+from agent.autocorrector import _is_import_error  # noqa: E402
+
+_JEST_TOBE = (
+    "Error: expect(received).toBe(expected) // Object.is equality\n\n"
+    "Expected: 3\nReceived: 2\n    at Object.toBe (/x/fmt.test.js:2:45)\n"
+)
+_JEST_BOOL = "Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: true\nReceived: false\n    at x"
+_JEST_STRING = 'Error: expect(received).toEqual(expected) // deep equality\n\nExpected: "abc"\nReceived: "ab"\n    at x'
+_JEST_CLOSE = (
+    "Error: expect(received).toBeCloseTo(expected, precision)\n\nExpected: 3.3\nReceived: 3.2\n\n"
+    "Expected precision:    2\nExpected difference: < 0.005\nReceived difference:   0.0999\n    at x"
+)
+_JEST_NOT = "Error: expect(received).not.toBe(expected) // Object.is equality\n\nExpected: not 3\n    at x"
+_JEST_ARRAY = (
+    "Error: expect(received).toEqual(expected) // deep equality\n\n- Expected  - 1\n+ Received  + 1\n\n"
+    "  Array [\n    1,\n-   3,\n+   2,\n  ]\n    at x"
+)
+_JEST_THROW = 'Error: expect(received).toThrow(expected)\n\nExpected substring: "x"\n\nReceived function did not throw\n    at x'
+_JEST_TYPEERROR = "TypeError: t.match is not a function\n    at Object.match (/x/fmt.test.js:9:44)"
+_JEST_NULL = "Error: expect(received).toBeNull()\n\nReceived: 5\n    at x"
+_JEST_NO_MODULE = (
+    "  ● Test suite failed to run\n\n    Cannot find module 'modulo-que-no-existe' from 'falta.test.js'\n\n"
+    "    > 1 | const x = require('modulo-que-no-existe');\n"
+)
+
+
+@pytest.mark.parametrize("tb, expected, actual", [
+    (_JEST_TOBE, "3", "2"),
+    (_JEST_BOOL, "true", "false"),
+    (_JEST_STRING, '"abc"', '"ab"'),
+    (_JEST_CLOSE, "3.3", "3.2"),
+])
+def test_jest_expected_received_is_possible_bug(tb, expected, actual):
+    assert _classify_error(tb) == "posible_bug"
+    assert _extract_assert_values(tb) == (expected, actual)
+
+
+@pytest.mark.parametrize("tb", [_JEST_NOT, _JEST_ARRAY, _JEST_THROW, _JEST_TYPEERROR, _JEST_NULL])
+def test_jest_without_concrete_values_is_correctable(tb):
+    assert _classify_error(tb) == "corregible"
+
+
+def test_jest_cannot_find_module_is_import_error():
+    assert _is_import_error(_JEST_NO_MODULE)
+    assert not _is_import_error(_JEST_TYPEERROR)
+
+
+def test_autocorrect_marks_jest_cannot_find_module_without_llm():
+    client = MagicMock()
+    results = {"tests_generados/unit/falta.test.js": {"status": "error", "traceback": _JEST_NO_MODULE}}
+    final = autocorrect(results, ".", client=client)
+    assert final["tests_generados/unit/falta.test.js"]["reason"] == "import_error"
+    client.generate.assert_not_called()
+
+
+def test_autocorrect_marks_jest_value_mismatch_as_possible_bug_without_llm():
+    client = MagicMock()
+    final = autocorrect({"u/a.test.js::factorial": {"status": "failed", "traceback": _JEST_TOBE}}, ".", client=client)
+    assert final["u/a.test.js::factorial"]["status"] == "posible_bug"
+    assert (final["u/a.test.js::factorial"]["expected"], final["u/a.test.js::factorial"]["actual"]) == ("3", "2")
+    client.generate.assert_not_called()
+
+
+def test_pytest_is_literal_is_possible_bug_real_case_bisiesto():
+    # Caso real de HU-21: es_bisiesto(2000) devuelve False (bug), el test esperaba True
+    tb = (
+        "    def test_es_bisiesto_edge_case():\n"
+        ">       assert es_bisiesto(2000) is True\n"
+        "E       assert False is True\n"
+        "E        +  where False = es_bisiesto(2000)\n\n"
+        "tests_generados/unit/test_calculadora.py:26: AssertionError"
+    )
+    assert _classify_error(tb) == "posible_bug"
+    assert _extract_assert_values(tb) == ("True", "False")
+
+
+def test_pytest_is_none_is_possible_bug():
+    tb = ">       assert buscar(3) is None\nE       assert 5 is None\nE        +  where 5 = buscar(3)\nx.py:1: AssertionError"
+    # 5 no es un literal True/False/None: no se clasifica por este patrón
+    assert _classify_error(tb) == "corregible"
+
+
+def test_pytest_is_literal_inline_format():
+    assert _classify_error("AssertionError: assert False is True") == "posible_bug"
