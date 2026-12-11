@@ -13,12 +13,15 @@ Prerequisitos:
 
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+TESTS_ROOT = Path("tests_generados")
 
 
 def run(tests_dir: str, repo_path: str = "") -> tuple[dict, float | None]:
@@ -63,11 +66,19 @@ def _run_pytest(tests_dir: str, repo_path: str = "") -> tuple[dict, float | None
     if repo_path and has_cov:
         cmd += [f"--cov={repo_path}", "--cov-report=term-missing"]
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, env=_coverage_env(tests_path))
 
     output = result.stdout + result.stderr
     coverage_pct = _parse_coverage(output) if (repo_path and has_cov) else None
     return _parse_output(output), coverage_pct
+
+
+def _coverage_env(tests_path: Path, name: str = ".coverage") -> dict:
+    """Entorno de pytest con el archivo de datos de coverage dentro de tests_generados/
+    (se borra con cada corrida; nunca se lee uno de una corrida anterior)."""
+    data_file = tests_path.resolve() / name
+    data_file.unlink(missing_ok=True)
+    return {**os.environ, "COVERAGE_FILE": str(data_file)}
 
 
 def _parse_coverage(output: str) -> float | None:
@@ -116,9 +127,15 @@ def _run_jest(tests_dir: str) -> tuple[dict, float | None]:
     if not config_dirs:
         config_dirs = [js_files[0].parent]
 
+    # HU-23: config única en la raíz de tests_generados (unit + integración en una sola
+    # corrida, cobertura total unida). Las configs por carpeta quedan como compatibilidad.
+    if (tests_path / "jest.config.js").exists():
+        config_dirs = [tests_path]
+
     results = {}
     coverage_pct: float | None = None
     for cwd in config_dirs:
+        shutil.rmtree(cwd / "coverage", ignore_errors=True)
         result = subprocess.run(
             ["npx", "jest", "--json", "--coverage", "--coverageReporters=json-summary"],
             capture_output=True,
@@ -132,21 +149,53 @@ def _run_jest(tests_dir: str) -> tuple[dict, float | None]:
     return results, coverage_pct
 
 
+def write_jest_config(repo: Path, tests_root: Path = TESTS_ROOT) -> Path:
+    """
+    Escribe el jest.config.js único de tests_generados/ (HU-23), para unit e integración.
+
+    - rootDir: carpeta común a tests_generados/ y al repo. Jest solo instrumenta archivos
+      bajo rootDir: con el repo fuera de la carpeta del agente, la config vieja
+      (rootDir '../..') daba cobertura 'Unknown' (N/A).
+    - roots: solo tests_generados/ y el repo, para que Jest no recorra toda la carpeta común.
+    - testMatch: solo los tests generados (nunca los tests propios del repo).
+    - coverageDirectory: tests_generados/coverage, que se borra antes de cada ejecución.
+    """
+    tests_abs = tests_root.resolve()
+    repo_abs = Path(repo).resolve()
+    common = Path(os.path.commonpath([tests_abs, repo_abs]))
+    rel_tests = os.path.relpath(tests_abs, common)
+    rel_repo = os.path.relpath(repo_abs, common)
+    rel_repo_glob = "" if rel_repo == "." else rel_repo + "/"
+    q = json.dumps
+    config = (
+        "module.exports = {\n"
+        f"  rootDir: {q(str(common))},\n"
+        f"  roots: [{q(str(tests_abs))}, {q(str(repo_abs))}],\n"
+        f"  testMatch: [{q('<rootDir>/' + rel_tests + '/**/*.test.{js,ts}')}],\n"
+        f"  modulePaths: [{q(str(repo_abs))}],\n"
+        "  coverageProvider: 'v8',\n"
+        f"  collectCoverageFrom: [{q(rel_repo_glob + '**/*.{js,ts}')}, "
+        "'!**/node_modules/**', '!**/*.test.{js,ts}', '!**/jest.config.js'],\n"
+        f"  coverageDirectory: {q(str(tests_abs / 'coverage'))},\n"
+        "};\n"
+    )
+    tests_root.mkdir(parents=True, exist_ok=True)
+    path = tests_root / "jest.config.js"
+    path.write_text(config, encoding="utf-8")
+    return path
+
+
 def _parse_jest_coverage(cwd: Path) -> float | None:
     """
     Lee coverage/coverage-summary.json generado por Jest y extrae cobertura de lineas.
 
     Jest escribe el archivo cuando se usa --coverage --coverageReporters=json-summary.
-    Con rootDir: '../..', Jest escribe en rootDir/coverage/ (dos niveles arriba de cwd).
-    Se prueban ambas ubicaciones para soportar ambas configuraciones.
+    La config del agente fija coverageDirectory en <cwd>/coverage, que se borra antes
+    de cada ejecución: nunca se lee la cobertura de una corrida anterior.
     Retorna None si el archivo no existe o no puede parsearse.
     """
-    candidates = [
-        cwd / "coverage" / "coverage-summary.json",
-        cwd.parent.parent / "coverage" / "coverage-summary.json",
-    ]
-    summary_path = next((p for p in candidates if p.exists()), None)
-    if summary_path is None:
+    summary_path = cwd / "coverage" / "coverage-summary.json"
+    if not summary_path.exists():
         return None
     try:
         data = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -187,9 +236,9 @@ def _run_maven(tests_dir: str) -> tuple[dict, float | None]:
         return {}, None
 
     results = {}
-    coverage_pct: float | None = None
     for pom_path in pom_files:
         maven_root = pom_path.parent
+        _clean_jacoco(maven_root)
         subprocess.run(
             ["mvn", "test", "--batch-mode", "-fae"],
             text=True,
@@ -202,10 +251,51 @@ def _run_maven(tests_dir: str) -> tuple[dict, float | None]:
         )
         surefire_dir = maven_root / "target" / "surefire-reports"
         results.update(_parse_surefire_reports(surefire_dir))
-        if coverage_pct is None:
-            coverage_pct = _parse_jacoco_coverage(maven_root)
 
-    return results, coverage_pct
+    # HU-23: unit e integración son proyectos Maven distintos sobre las mismas fuentes:
+    # la cobertura total es la unión de las líneas cubiertas de todos los jacoco.xml.
+    return results, _jacoco_union([p.parent for p in pom_files])
+
+
+def _clean_jacoco(maven_root: Path) -> None:
+    """Borra el reporte y los datos de JaCoCo de una ejecución anterior."""
+    shutil.rmtree(maven_root / "target" / "site" / "jacoco", ignore_errors=True)
+    (maven_root / "target" / "jacoco.exec").unlink(missing_ok=True)
+
+
+def _jacoco_lines(maven_root: Path) -> dict | None:
+    """{(paquete, archivo, línea): cubierta} de target/site/jacoco/jacoco.xml, o None."""
+    jacoco_xml = maven_root / "target" / "site" / "jacoco" / "jacoco.xml"
+    if not jacoco_xml.exists():
+        return None
+    try:
+        root = ET.parse(jacoco_xml).getroot()
+    except ET.ParseError:
+        return None
+    lines = {}
+    for pkg in root.iter("package"):
+        for sf in pkg.findall("sourcefile"):
+            for line in sf.findall("line"):
+                key = (pkg.get("name", ""), sf.get("name", ""), int(line.get("nr", 0)))
+                covered = int(line.get("ci", 0)) > 0
+                lines[key] = lines.get(key, False) or covered
+    return lines
+
+
+def _jacoco_union(maven_roots: list) -> float | None:
+    """Cobertura de líneas de la unión de los jacoco.xml (una línea cuenta si algún proyecto la cubre)."""
+    union: dict = {}
+    found = False
+    for root in maven_roots:
+        lines = _jacoco_lines(root)
+        if lines is None:
+            continue
+        found = True
+        for key, covered in lines.items():
+            union[key] = union.get(key, False) or covered
+    if not found or not union:
+        return _parse_jacoco_coverage(maven_roots[0]) if found else None
+    return sum(union.values()) / len(union) * 100
 
 
 def _parse_jacoco_coverage(maven_root: Path) -> float | None:
@@ -425,3 +515,122 @@ def _attach_tracebacks(output: str, results: dict) -> None:
             if test_id.endswith(f"::{func_name}"):
                 results[test_id]["traceback"] = traceback_text
                 break
+
+
+# ---------------------------------------------------------------------------
+# HU-23: cobertura solo de los tests aprobados (re-ejecución final)
+# ---------------------------------------------------------------------------
+
+def coverage_of_passed(final: dict, repo_path: str, tests_dir: str = str(TESTS_ROOT)) -> tuple[float | None, list[str]]:
+    """
+    Re-ejecuta SOLO los tests que terminaron 'passed' (después de la autocorrección)
+    y mide la cobertura que dan: pytest con los ids, Jest con -t (alternancia de los
+    nombres completos) y Maven con -Dtest=Suite#m1+m2. Unit e integración se unen
+    igual que en la cobertura total.
+
+    Returns:
+        (cobertura, avisos). Para cada lenguaje con tests generados, si ninguno
+        quedó aprobado la cobertura es 0. Se devuelve la del primer lenguaje con
+        tests (Python, JS, Java), igual que run(). None si no hay tests.
+    """
+    warnings: list[str] = []
+    tests_path = Path(tests_dir)
+    py, js, java = {}, {}, {}
+    for tid, info in final.items():
+        if tid.split("::", 1)[0].endswith(".py"):
+            py[tid] = info
+        elif "js_file" in info:
+            js[tid] = info
+        elif "::" in tid:
+            java[tid] = info
+    for pct in (
+        _passed_cov_pytest(py, repo_path, tests_path),
+        _passed_cov_jest(js, tests_path, warnings),
+        _passed_cov_maven(java, tests_path),
+    ):
+        if pct is not None:
+            return pct, warnings
+    return None, warnings
+
+
+def _passed(group: dict) -> list:
+    return [tid for tid, info in group.items() if info.get("status") == "passed"]
+
+
+def _passed_cov_pytest(group: dict, repo_path: str, tests_path: Path) -> float | None:
+    if not group or not repo_path or importlib.util.find_spec("pytest_cov") is None:
+        return None
+    ids = _passed(group)
+    if not ids:
+        return 0.0
+    cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *ids,
+           f"--cov={repo_path}", "--cov-report=term-missing"]
+    result = subprocess.run(cmd, capture_output=True, text=True,
+                            env=_coverage_env(tests_path, ".coverage_aprobados"))
+    return _parse_coverage(result.stdout + result.stderr)
+
+
+def _jest_regex_escape(text: str) -> str:
+    return re.sub(r"([.*+?^${}()|\[\]\\/])", r"\\\1", text)
+
+
+def _passed_cov_jest(group: dict, tests_path: Path, warnings: list) -> float | None:
+    if not group or not (tests_path / "jest.config.js").exists():
+        return None
+    ids = _passed(group)
+    if not ids:
+        return 0.0
+    files = sorted({group[t]["js_file"] for t in ids})
+    names = {" ".join(group[t]["js_titles"]) for t in ids if group[t].get("js_titles")}
+    # Jest -t filtra por nombre completo: un test no aprobado con el mismo nombre
+    # en uno de esos archivos también se ejecutaría.
+    clashes = sorted({
+        " ".join(info["js_titles"]) for t, info in group.items()
+        if info.get("status") != "passed" and info.get("js_titles")
+        and info["js_file"] in files and " ".join(info["js_titles"]) in names
+    })
+    if clashes:
+        warnings.append(
+            f"Cobertura de aprobados (Jest): {len(clashes)} nombre(s) de test repetido(s) entre "
+            f"aprobados y no aprobados; la medición incluye también estos últimos: "
+            + "; ".join(clashes[:5])
+        )
+    cmd = ["npx", "jest", "--json", "--coverage", "--coverageReporters=json-summary",
+           "--runTestsByPath", *[str(Path(f).resolve()) for f in files]]
+    suite_level = [t for t in ids if not group[t].get("js_titles")]
+    if not suite_level:
+        cmd += ["-t", "^(" + "|".join(_jest_regex_escape(n) for n in sorted(names)) + ")$"]
+    shutil.rmtree(tests_path / "coverage", ignore_errors=True)
+    subprocess.run(cmd, capture_output=True, text=True, cwd=str(tests_path))
+    return _parse_jest_coverage(tests_path)
+
+
+def _passed_cov_maven(group: dict, tests_path: Path) -> float | None:
+    if not group or not shutil.which("mvn"):
+        return None
+    poms = [p.parent for p in tests_path.resolve().rglob("pom.xml")]
+    if not poms:
+        return None
+    for root in poms:
+        _clean_jacoco(root)
+    ids = _passed(group)
+    if not ids:
+        return 0.0
+    # Agrupar Suite#metodo por proyecto Maven (unit/, integration/)
+    per_root: dict = {}
+    for tid in ids:
+        suite, method = tid.split("::", 1)
+        simple = suite.split(".")[-1]
+        for root in poms:
+            if any(root.joinpath("src", "test", "java").rglob(f"{simple}.java")):
+                per_root.setdefault(root, {}).setdefault(simple, []).append(method)
+                break
+    for root, suites in per_root.items():
+        selector = ",".join(f"{s}#{'+'.join(ms)}" for s, ms in sorted(suites.items()))
+        subprocess.run(["mvn", "test", "--batch-mode", "-fae", f"-Dtest={selector}",
+                        "-Dsurefire.failIfNoSpecifiedTests=false"],
+                       capture_output=True, text=True, cwd=str(root))
+        subprocess.run(["mvn", "jacoco:report", "--batch-mode"],
+                       capture_output=True, text=True, cwd=str(root))
+    pct = _jacoco_union(list(per_root)) if per_root else None
+    return pct if pct is not None else 0.0

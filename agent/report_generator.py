@@ -43,6 +43,8 @@ def generate(
     discarded_files: list | None = None,
     now: datetime.datetime | None = None,
     autocorrection: bool = True,
+    coverage_passed_pct: float | None = None,
+    coverage_warnings: list | None = None,
 ) -> pathlib.Path:
     """
     Genera el reporte de la corrida y lo guarda en reportes/ y en reporte.md.
@@ -61,6 +63,9 @@ def generate(
                          contener ningun test. Lista de dicts {'file', 'reason'}.
         now: Fecha/hora de la corrida (para tests); por defecto, la actual.
         autocorrection: False si se corrió con --sin-autocorreccion (HU-24).
+        coverage_passed_pct: cobertura dada solo por los tests aprobados (HU-23);
+                             coverage_pct es la total (unit + integración, corrida inicial).
+        coverage_warnings: avisos de la medición de cobertura de aprobados.
 
     Returns:
         Ruta del reporte guardado en reportes/.
@@ -80,6 +85,7 @@ def generate(
     fecha = now.strftime("%Y-%m-%d %H:%M:%S")
     total = len(results)
     cov_str = f"{coverage_pct:.0f}%" if coverage_pct is not None else "N/A"
+    cov_passed_str = f"{coverage_passed_pct:.0f}%" if coverage_passed_pct is not None else "N/A"
 
     lines = [
         f"# Reporte de tests — {repo_name}",
@@ -93,7 +99,8 @@ def generate(
         lines.append(model_line)
     lines += [
         f"**Tiempo total:** {elapsed:.1f}s",
-        f"**Cobertura:** {cov_str}",
+        f"**Cobertura total (unit + integración, todos los tests generados):** {cov_str}",
+        f"**Cobertura solo con tests aprobados:** {cov_passed_str}",
         "",
         "## Resumen",
         "",
@@ -103,10 +110,13 @@ def generate(
         f"| Failed | {len(failed_items)} |",
         f"| Sin resolver | {len(unresolved_items)} |",
         f"| Posible bug | {len(possible_bug_items)} |",
-        f"| Cobertura | {cov_str} |",
+        f"| Cobertura total | {cov_str} |",
+        f"| Cobertura (aprobados) | {cov_passed_str} |",
         "",
         f"**Total:** {total} tests",
     ]
+    for warning in coverage_warnings or []:
+        lines.append(f"> ⚠️ {warning}")
     if not autocorrection:
         lines.append(
             "**Autocorrección:** desactivada (`--sin-autocorreccion`): los fallidos se "

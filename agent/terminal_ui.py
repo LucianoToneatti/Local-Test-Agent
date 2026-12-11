@@ -83,6 +83,7 @@ def print_summary(
     elapsed: float,
     coverage_pct: float | None = None,
     possible_bugs: int = 0,
+    coverage_passed_pct: float | None = None,
 ) -> None:
     """Imprime el resumen final con colores y tiempo formateado."""
     total = passed + failed + unresolved + possible_bugs
@@ -96,7 +97,9 @@ def print_summary(
     print(f"  {bugs_str}")
     print(f"  Total:        {total}")
     if coverage_pct is not None:
-        print(f"  Cobertura:    {coverage_pct:.0f}%")
+        print(f"  Cobertura:    {coverage_pct:.0f}% (total)")
+    if coverage_passed_pct is not None:
+        print(f"  Cob. aprob.:  {coverage_passed_pct:.0f}% (solo tests aprobados)")
     print(f"  Tiempo:       {format_elapsed(elapsed)}")
     print()
 

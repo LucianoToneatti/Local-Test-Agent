@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from agent.llm_client import LLMClient
+from agent.test_runner import write_jest_config
 from agent.test_generator import _compile_and_fix_java, contains_tests, discard
 from prompts.prompt_builder import (
     IntegrationPromptTemplate,
@@ -266,14 +267,8 @@ def _generate_js_pair_test(
 
 
 def _write_js_jest_config(repo: Path) -> None:
-    """Escribe jest.config.js en el directorio de integración con modulePaths al repo."""
-    config = (
-        "module.exports = {\n"
-        "  rootDir: '.',\n"
-        f"  modulePaths: ['{repo}'],\n"
-        "};\n"
-    )
-    (OUTPUT_DIR / "jest.config.js").write_text(config)
+    """Escribe el jest.config.js único de tests_generados/ (ver test_runner.write_jest_config)."""
+    write_jest_config(repo, OUTPUT_DIR.parent)
 
 
 def _write_conftest(repo: Path) -> None:

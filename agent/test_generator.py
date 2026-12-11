@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from agent.llm_client import LLMClient
+from agent.test_runner import write_jest_config
 from prompts.prompt_builder import PromptBuilder, clean_response
 
 OUTPUT_DIR = Path("tests_generados/unit")
@@ -180,27 +181,8 @@ def _build_js_import_header(module_name: str, file_info: dict) -> str:
 
 
 def _write_jest_config(repo: Path) -> None:
-    """
-    Escribe jest.config.js en el directorio de tests generados.
-
-    rootDir: '../..' apunta al directorio raíz del proyecto (dos niveles arriba
-    de tests_generados/unit/). Así Jest puede encontrar los archivos fuente del
-    repo y escribir coverage/ en un lugar predecible.
-    coverageProvider: 'v8' instrumenta sin Babel, evitando errores con CommonJS.
-    """
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    root_dir_abs = (OUTPUT_DIR / "../..").resolve()
-    repo_relpath = os.path.relpath(repo, root_dir_abs)
-    config = (
-        "module.exports = {\n"
-        "  rootDir: '../..',\n"
-        f"  testMatch: ['<rootDir>/tests_generados/unit/**/*.test.{{js,ts}}'],\n"
-        f"  modulePaths: ['<rootDir>/{repo_relpath}'],\n"
-        "  coverageProvider: 'v8',\n"
-        f"  collectCoverageFrom: ['{repo_relpath}/**/*.{{js,ts}}'],\n"
-        "};\n"
-    )
-    (OUTPUT_DIR / "jest.config.js").write_text(config)
+    """Escribe el jest.config.js único de tests_generados/ (ver test_runner.write_jest_config)."""
+    write_jest_config(repo, OUTPUT_DIR.parent)
 
 
 def _generate_blocks_for_file(

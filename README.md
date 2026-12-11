@@ -40,7 +40,9 @@ Automatic unit and integration test generation agent for **Python, JavaScript/Ty
 - **Auto-fix (Python, JavaScript/TypeScript, Java):** each failing test is resent to the LLM with the most recent traceback, up to 3 attempts. Only that block is replaced (pytest function, Jest `test()`/`it()` inside its `describe()`s, or JUnit `@Test` method) and only that test is re-run (`pytest <id>`, `npx jest -t`, `mvn test -Dtest=Suite#method`). If the attempts run out, the original block is restored. If a fix solves the error and the test then fails on a value mismatch, the fix is kept and the test is reported as a possible bug.
 - **Oracle protection:** a fix is rejected at the first attempt, the original block is restored and the test is reported as a *possible bug* (showing the original assertion and the model's proposal) if it changes an expected value, an input, a tolerance or an expected exception, deletes an assertion, throws the expected exception itself (`throw`/`raise` added to the test), or redefines the function under test inside the test. Values are compared normalized (`120 == 120.0`, `'a' == "a"`).
 - **Bug diagnosis:** distinguishes between a fixable test error and a possible real bug in the code. A failure is a *possible bug* (not sent to the LLM) when it shows a concrete expected-vs-actual mismatch: pytest `assert A == B` or `assert <literal> is <literal>` (e.g. `assert False is True`), JUnit `expected: <X> but was: <Y>` (including `assertTrue`/`assertFalse`), Jest `Expected: X / Received: Y`, or a truthiness assertion on a computed value (pytest `assert f(x)` / `assert not f(x)`, Jest `toBeTruthy()` / `toBeFalsy()`). Import errors (`ModuleNotFoundError`/`ImportError`, Jest `Cannot find module`, including test files that fail to load) are reported as such without calling the LLM.
-- **Coverage:** Python (pytest-cov), JavaScript/TypeScript (Jest V8), Java (JaCoCo 0.8.13)
+- **Coverage:** Python (pytest-cov), JavaScript/TypeScript (Jest V8), Java (JaCoCo 0.8.13). Two figures are reported:
+  - *Total coverage:* initial run of all generated tests, unit and integration together. Python runs a single pytest. JS/TS uses a single `tests_generados/jest.config.js` whose `rootDir` is the folder shared by the agent and the repo, so a repo outside the agent folder is still instrumented. Java takes the union of the covered lines of the unit and integration `jacoco.xml` files. Coverage data from a previous run is deleted first and never read.
+  - *Coverage of passed tests only:* a final re-run with only the tests that ended up passing, after auto-fix: pytest with the test ids, Jest `-t` with the passed test names (the report warns when a non-passing test shares a name with a passed one), Maven `-Dtest=Suite#m1+m2`. If every test passed on the first run, it equals the total coverage.
 
 ---
 
@@ -143,6 +145,14 @@ mvn --version           # 3.9+ (if analyzing Java)
 source venv/bin/activate
 python3 agent.py --repo ./path/to/repository
 ```
+
+### Without auto-fix
+
+```bash
+python3 agent.py --repo ./examples --sin-autocorreccion
+```
+
+Generates and runs the tests but never asks the LLM to fix them. Failing tests are still classified without the LLM (import error / possible bug); the rest are reported as unresolved with the reason "autocorrección desactivada". The report states that auto-fix was disabled. Useful to measure the raw quality of the generated tests.
 
 > **Note:** the repository being analyzed must use only the language's standard library (no external dependencies such as pip packages, npm modules, or third-party Maven dependencies).
 
@@ -322,7 +332,8 @@ v1.0
   Sin resolver: 6
   Posible bug:  2
   Total:        40
-  Cobertura:    100%
+  Cobertura:    100% (total)
+  Cob. aprob.:  100% (solo tests aprobados)
   Tiempo:       1m 08s
 ```
 
@@ -342,7 +353,7 @@ The agent deletes `tests_generados/` at the start of each run, writes the new te
 - JavaScript/TypeScript: `tests_generados/integration/<a>_<b>.test.js`
 - Java: `tests_generados/integration/src/test/java/<A><B>IntegrationTest.java`
 
-**Report:** date, provider and model, duration, coverage, summary table, tests passed before autocorrection and tests fixed by it, failed tests, unresolved tests with their reason (outside the autocorrection cap, import error, attempts exhausted, test not locatable) and real number of LLM attempts, detected possible bugs (with the original assertion and the rejected proposal when the oracle protection fired), and generated test files discarded because they contained no tests.
+**Report:** date, provider and model, duration, total coverage and coverage of passed tests only, summary table, tests passed before autocorrection and tests fixed by it, failed tests, unresolved tests with their reason (outside the autocorrection cap, import error, attempts exhausted, test not locatable) and real number of LLM attempts, detected possible bugs (with the original assertion and the rejected proposal when the oracle protection fired), and generated test files discarded because they contained no tests.
 
 ---
 
@@ -362,7 +373,7 @@ Local-Test-Agent/
 │   ├── repo_explorer.py         # Explores .py/.js/.ts/.java files
 │   ├── terminal_ui.py           # ANSI colors, progress bar, final summary
 │   ├── test_generator.py        # Unit tests (Python, JS/TS, Java)
-│   └── test_runner.py           # pytest / Jest / Maven + coverage parsing
+│   └── test_runner.py           # pytest / Jest / Maven, coverage (total and passed-only), jest.config.js
 ├── prompts/
 │   └── prompt_builder.py        # Prompt templates per language and test type
 ├── examples/                    # Python example: calculadora.py, estadistica.py

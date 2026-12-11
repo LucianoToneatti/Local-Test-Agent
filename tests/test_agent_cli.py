@@ -24,6 +24,13 @@ def _no_real_cleanup():
         yield mock_clean
 
 
+@pytest.fixture(autouse=True)
+def _no_real_coverage_rerun():
+    """La re-ejecución de cobertura de aprobados (HU-23) nunca corre de verdad en estos tests."""
+    with patch("agent_main.coverage_of_passed", return_value=(55.0, ["aviso"])) as mock_cov:
+        yield mock_cov
+
+
 def _make_mocks(tmp_path):
     """Context managers to isolate main() from external dependencies.
 
@@ -167,3 +174,65 @@ def test_main_passes_run_metadata_to_report(tmp_path):
     assert kwargs["initial_passed"] == 1
     assert kwargs["corrected"] == 1
     assert kwargs["discarded_files"] == [{"file": "u", "reason": "r"}]
+    assert kwargs["autocorrection"] is True
+
+
+def test_main_sin_autocorreccion_classifies_without_llm(tmp_path):
+    """HU-24: con --sin-autocorreccion se llama a autocorrect(enabled=False) y el reporte lo indica."""
+    mocks = _make_mocks(tmp_path)
+    results = {"t::b": {"status": "failed", "traceback": "NameError"}}
+    final = {"t::b": {"status": "sin_resolver", "traceback": "NameError",
+                      "reason": "autocorreccion_desactivada", "attempts": []}}
+    with mocks["llm"] as llm, mocks["explore"], mocks["extract"], \
+         patch("agent_main.generate_unit", return_value=[]), \
+         patch("agent_main.generate_integration", return_value=[]), \
+         patch("agent_main.run_tests", return_value=(results, None)), \
+         patch("agent_main.autocorrect", return_value=final) as ac, \
+         mocks["report_generate"] as mock_rg:
+        llm.return_value.model = "m"
+        llm.return_value.num_ctx = None
+        sys.argv = ["agent.py", "--repo", str(tmp_path), "--provider", "groq", "--sin-autocorreccion"]
+        main()
+    assert ac.call_args.kwargs["enabled"] is False
+    kwargs = mock_rg.generate.call_args.kwargs
+    assert kwargs["autocorrection"] is False
+    assert kwargs["corrected"] == 0
+
+
+
+def test_main_measures_coverage_of_passed_when_some_failed(tmp_path, _no_real_coverage_rerun):
+    """HU-23: con fallidos se re-ejecutan los aprobados; la total y la de aprobados van al reporte."""
+    mocks = _make_mocks(tmp_path)
+    results = {"t::a": {"status": "passed", "traceback": None},
+               "t::b": {"status": "failed", "traceback": "NameError"}}
+    with mocks["llm"] as llm, mocks["explore"], mocks["extract"], \
+         patch("agent_main.generate_unit", return_value=[]), \
+         patch("agent_main.generate_integration", return_value=[]), \
+         patch("agent_main.run_tests", return_value=(results, 80.0)), \
+         patch("agent_main.autocorrect", return_value=dict(results)), \
+         mocks["report_generate"] as mock_rg:
+        llm.return_value.model = "m"
+        llm.return_value.num_ctx = None
+        sys.argv = ["agent.py", "--repo", str(tmp_path), "--provider", "groq"]
+        main()
+    _no_real_coverage_rerun.assert_called_once()
+    kwargs = mock_rg.generate.call_args.kwargs
+    assert kwargs["coverage_pct"] == 80.0
+    assert kwargs["coverage_passed_pct"] == 55.0
+    assert kwargs["coverage_warnings"] == ["aviso"]
+
+
+def test_main_all_passed_reuses_total_coverage(tmp_path, _no_real_coverage_rerun):
+    mocks = _make_mocks(tmp_path)
+    results = {"t::a": {"status": "passed", "traceback": None}}
+    with mocks["llm"] as llm, mocks["explore"], mocks["extract"], \
+         patch("agent_main.generate_unit", return_value=[]), \
+         patch("agent_main.generate_integration", return_value=[]), \
+         patch("agent_main.run_tests", return_value=(results, 80.0)), \
+         mocks["report_generate"] as mock_rg:
+        llm.return_value.model = "m"
+        llm.return_value.num_ctx = None
+        sys.argv = ["agent.py", "--repo", str(tmp_path), "--provider", "groq"]
+        main()
+    _no_real_coverage_rerun.assert_not_called()
+    assert mock_rg.generate.call_args.kwargs["coverage_passed_pct"] == 80.0

@@ -510,11 +510,14 @@ def test_generate_js_creates_jest_config(tmp_path, monkeypatch):
         MockClient.return_value.generate.return_value = VALID_JS_CODE
         generate(repo, ast_result)
 
-    jest_config = tmp_path / "tests_generados" / "unit" / "jest.config.js"
+    # HU-23: config única en tests_generados/ (unit + integración)
+    jest_config = tmp_path / "tests_generados" / "jest.config.js"
     assert jest_config.exists()
+    assert not (tmp_path / "tests_generados" / "unit" / "jest.config.js").exists()
     content = jest_config.read_text()
-    assert "rootDir: '../..'" in content
-    assert "modulePaths" in content
+    assert f'rootDir: "{tmp_path.resolve()}"' in content
+    assert f'modulePaths: ["{(tmp_path / "repo").resolve()}"]' in content
+    assert 'collectCoverageFrom: ["repo/**/*.{js,ts}"' in content
 
 
 def test_generate_block_js_valid_output():

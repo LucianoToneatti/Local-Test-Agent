@@ -8,8 +8,9 @@ from agent.report_generator import _last_traceback_line
 
 @pytest.fixture(autouse=True)
 def _isolated_reports_dir(tmp_path, monkeypatch):
-    """Ningún test escribe en reportes/ real del agente."""
+    """Ningún test escribe en reportes/ ni en reporte.md reales del agente."""
     monkeypatch.setattr(rg, "_REPORTS_DIR", tmp_path / "reportes")
+    monkeypatch.setattr(rg, "_OUTPUT_PATH", tmp_path / "reporte.md")
 
 
 # ---------------------------------------------------------------------------
@@ -225,8 +226,8 @@ def test_generate_coverage_shown_when_provided(tmp_path, monkeypatch):
     monkeypatch.setattr(rg, "_OUTPUT_PATH", output_file)
     rg.generate({}, "myrepo", 5.0, coverage_pct=78.0)
     content = output_file.read_text()
-    assert "78%" in content
-    assert "**Cobertura:**" in content
+    assert "**Cobertura total (unit + integración, todos los tests generados):** 78%" in content
+    assert "**Cobertura solo con tests aprobados:** N/A" in content
 
 
 def test_generate_coverage_na_when_none(tmp_path, monkeypatch):
@@ -242,7 +243,7 @@ def test_generate_coverage_in_summary_table(tmp_path, monkeypatch):
     monkeypatch.setattr(rg, "_OUTPUT_PATH", output_file)
     rg.generate({}, "myrepo", 5.0, coverage_pct=65.0)
     content = output_file.read_text()
-    assert "| Cobertura | 65% |" in content
+    assert "| Cobertura total | 65% |" in content
 
 
 def test_generate_coverage_default_is_na(tmp_path, monkeypatch):
@@ -250,7 +251,8 @@ def test_generate_coverage_default_is_na(tmp_path, monkeypatch):
     monkeypatch.setattr(rg, "_OUTPUT_PATH", output_file)
     rg.generate({}, "myrepo", 5.0)
     content = output_file.read_text()
-    assert "| Cobertura | N/A |" in content
+    assert "| Cobertura total | N/A |" in content
+    assert "| Cobertura (aprobados) | N/A |" in content
 
 
 # ---------------------------------------------------------------------------
@@ -432,8 +434,6 @@ def test_possible_bug_lines_oracle_and_bug_after_fix():
 
 
 def test_report_sin_autocorreccion(tmp_path, monkeypatch):
-    monkeypatch.setattr(rg, "_REPORTS_DIR", tmp_path / "reportes")
-    monkeypatch.chdir(tmp_path)
     results = {"t::b": {"status": "sin_resolver", "traceback": "NameError: x",
                         "reason": "autocorreccion_desactivada", "attempts": []}}
     path = rg.generate(results, "repo", 1.0, provider="groq", model="m",
@@ -442,3 +442,14 @@ def test_report_sin_autocorreccion(tmp_path, monkeypatch):
     assert "**Autocorrección:** desactivada" in text
     assert "corregidos por el autocorrector" not in text
     assert "Motivo: autocorrección desactivada (no se intentó) — intentos con el LLM: 0" in text
+
+
+
+def test_generate_total_and_passed_coverage_with_warning(tmp_path):
+    path = rg.generate({}, "myrepo", 5.0, coverage_pct=80.0, coverage_passed_pct=55.4,
+                       coverage_warnings=["2 nombre(s) de test repetido(s)"])
+    content = pathlib.Path(path).read_text()
+    assert "| Cobertura total | 80% |" in content
+    assert "| Cobertura (aprobados) | 55% |" in content
+    assert "**Cobertura solo con tests aprobados:** 55%" in content
+    assert "> ⚠️ 2 nombre(s) de test repetido(s)" in content

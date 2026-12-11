@@ -24,7 +24,7 @@ from agent.llm_client import (
 )
 from agent.repo_explorer import explore
 from agent.test_generator import generate as generate_unit
-from agent.test_runner import run as run_tests
+from agent.test_runner import coverage_of_passed, run as run_tests
 
 
 _AGENT_ROOT = pathlib.Path(__file__).parent
@@ -70,7 +70,14 @@ def main() -> None:
         metavar="TOKENS",
         help=f"Ventana de contexto de Ollama (solo --provider local). Default: {DEFAULT_OLLAMA_NUM_CTX}.",
     )
+    parser.add_argument(
+        "--sin-autocorreccion",
+        action="store_true",
+        help="No corregir tests con el LLM: los fallidos se clasifican (error de import / "
+             "posible bug) y el resto queda sin resolver.",
+    )
     args = parser.parse_args()
+    autocorrection = not args.sin_autocorreccion
 
     repo = pathlib.Path(args.repo).expanduser().resolve()
     if not repo.is_dir():
@@ -121,7 +128,15 @@ def main() -> None:
             terminal_ui.print_result_line(test_id, info["status"])
         print()
 
-        if failed > 0:
+        if failed > 0 and not autocorrection:
+            terminal_ui.print_step(f"Clasificando {failed} test(s) fallido(s) (autocorreccion desactivada)...")
+            final = autocorrect(results, str(repo), client=client, enabled=False)
+            unresolved = sum(1 for v in final.values() if v["status"] == "sin_resolver")
+            bugs = sum(1 for v in final.values() if v["status"] == "posible_bug")
+            terminal_ui.print_ok(
+                f"Clasificacion: {unresolved} sin resolver, {bugs} posible(s) bug (sin autocorreccion)\n"
+            )
+        elif failed > 0:
             terminal_ui.print_step(f"Autocorrigiendo {failed} test(s) fallido(s) (hasta 3 intentos)...")
             final = autocorrect(results, str(repo), client=client)
             corrected = _count_corrected(results, final)
@@ -136,6 +151,16 @@ def main() -> None:
     else:
         final = {}
 
+    coverage_passed_pct, coverage_warnings = None, []
+    if final:
+        if all(v["status"] == "passed" for v in results.values()):
+            coverage_passed_pct = coverage_pct  # mismos tests: no hace falta re-ejecutar
+        else:
+            terminal_ui.print_step("Midiendo cobertura de los tests aprobados...")
+            coverage_passed_pct, coverage_warnings = coverage_of_passed(final, str(repo), tests_dir)
+            for warning in coverage_warnings:
+                print(f"[WARN] {warning}")
+
     elapsed = time.time() - start
 
     terminal_ui.print_step("Generando reporte...")
@@ -143,7 +168,8 @@ def main() -> None:
         final, repo.name, elapsed, coverage_pct=coverage_pct,
         provider=args.provider, model=client.model, num_ctx=client.num_ctx,
         initial_passed=initial_passed, corrected=corrected,
-        discarded_files=discarded,
+        discarded_files=discarded, autocorrection=autocorrection,
+        coverage_passed_pct=coverage_passed_pct, coverage_warnings=coverage_warnings,
     )
     terminal_ui.print_ok(f"Reporte generado: {report_path} (copia en reporte.md)")
     terminal_ui.print_report_preview(final)
@@ -154,7 +180,7 @@ def main() -> None:
     possible_bugs_final = sum(1 for v in final.values() if v["status"] == "posible_bug")
     terminal_ui.print_summary(
         passed_final, failed_final, unresolved_final, elapsed, coverage_pct,
-        possible_bugs=possible_bugs_final,
+        possible_bugs=possible_bugs_final, coverage_passed_pct=coverage_passed_pct,
     )
 
 
