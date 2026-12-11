@@ -139,13 +139,13 @@ def test_autocorrect_passes_already_passing():
 
 
 def test_autocorrect_corrects_failing_test(tmp_path):
-    test_content = "def test_suma():\n    assert 1 + 1 == 3\n"
+    test_content = "def test_suma():\n    assert sumar(1, 1) == 2\n"
     f = _make_test_file(tmp_path, test_content)
     test_id = f"{f}::test_suma"
 
     results = {test_id: {"status": "failed", "traceback": "AssertionError"}}
 
-    fixed_code = "def test_suma():\n    assert 1 + 1 == 2"
+    fixed_code = "def test_suma():\n    resultado = sumar(1, 1)\n    assert resultado == 2"
     mock_run_result = MagicMock()
     mock_run_result.returncode = 0
     mock_run_result.stdout = ""
@@ -164,13 +164,13 @@ def test_autocorrect_corrects_failing_test(tmp_path):
 
 
 def test_autocorrect_marks_unresolved_after_3_attempts(tmp_path):
-    test_content = "def test_suma():\n    assert 1 + 1 == 3\n"
+    test_content = "def test_suma():\n    assert sumar(1, 1) == 2\n"
     f = _make_test_file(tmp_path, test_content)
     test_id = f"{f}::test_suma"
 
     results = {test_id: {"status": "failed", "traceback": "AssertionError"}}
 
-    fixed_code = "def test_suma():\n    assert 1 + 1 == 2"
+    fixed_code = "def test_suma():\n    resultado = sumar(1, 1)\n    assert resultado == 2"
     mock_run_result = MagicMock()
     mock_run_result.returncode = 1
     mock_run_result.stdout = "FAILED"
@@ -189,7 +189,7 @@ def test_autocorrect_marks_unresolved_after_3_attempts(tmp_path):
 
 
 def test_autocorrect_skips_invalid_llm_output(tmp_path):
-    test_content = "def test_suma():\n    assert 1 + 1 == 3\n"
+    test_content = "def test_suma():\n    assert sumar(1, 1) == 2\n"
     f = _make_test_file(tmp_path, test_content)
     test_id = f"{f}::test_suma"
 
@@ -208,7 +208,7 @@ def test_autocorrect_skips_invalid_llm_output(tmp_path):
 
 
 def test_autocorrect_returns_same_format_as_runner(tmp_path):
-    test_content = "def test_suma():\n    assert 1 + 1 == 3\n"
+    test_content = "def test_suma():\n    assert sumar(1, 1) == 2\n"
     f = _make_test_file(tmp_path, test_content)
     test_id = f"{f}::test_suma"
 
@@ -228,13 +228,13 @@ def test_autocorrect_returns_same_format_as_runner(tmp_path):
 
 
 def test_autocorrect_attempts_record_traceback_and_code(tmp_path):
-    test_content = "def test_suma():\n    assert 1 + 1 == 3\n"
+    test_content = "def test_suma():\n    assert sumar(1, 1) == 2\n"
     f = _make_test_file(tmp_path, test_content)
     test_id = f"{f}::test_suma"
 
     results = {test_id: {"status": "failed", "traceback": "NameError: name 'suma' is not defined"}}
 
-    generated = "def test_suma():\n    assert 1 + 1 == 2"
+    generated = "def test_suma():\n    resultado = sumar(1, 1)\n    assert resultado == 2"
     mock_run_result = MagicMock()
     mock_run_result.returncode = 1
     mock_run_result.stdout = "FAILED"
@@ -368,12 +368,12 @@ def test_autocorrect_possible_bug_not_attempted(tmp_path):
 
 
 def test_autocorrect_assert_no_values_still_corrected(tmp_path):
-    test_content = "def test_suma():\n    assert 1 + 1 == 3\n"
+    test_content = "def test_suma():\n    assert sumar(1, 1) == 2\n"
     f = _make_test_file(tmp_path, test_content)
     test_id = f"{f}::test_suma"
     results = {test_id: {"status": "failed", "traceback": "AssertionError"}}
 
-    fixed_code = "def test_suma():\n    assert 1 + 1 == 2"
+    fixed_code = "def test_suma():\n    resultado = sumar(1, 1)\n    assert resultado == 2"
     mock_run = MagicMock()
     mock_run.returncode = 0
     mock_run.stdout = ""

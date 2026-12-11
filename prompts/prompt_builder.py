@@ -36,6 +36,27 @@ class PromptTemplate:
         raise NotImplementedError(f"Template para '{self.language}' no implementado.")
 
 
+
+# Regla común de GENERACIÓN (HU-19): los valores esperados salen de la especificación
+# (nombre, docstring, comentarios, dominio), no de ejecutar mentalmente el código.
+# Si el código tiene un bug, el test debe fallar y revelarlo.
+_EXPECTED_FROM_SPEC_RULE = (
+    "\n- Compute every expected value from what the function SHOULD do according to its name, "
+    "its docstring or comments, and common domain knowledge (e.g. factorial(5) is 120; "
+    "the year 2000 is a leap year). Do NOT derive expected values by mentally executing the "
+    "implementation. If the name or documentation contradicts the implementation, the test "
+    "must follow the name or documentation, so that it reveals the bug."
+)
+
+# Regla común de CORRECCIÓN (HU-19): el autocorrector no puede tocar los oráculos.
+_KEEP_ORACLES_RULE = (
+    "\n- NEVER change what the test checks: keep every expected value, every input value passed "
+    "to the code under test, every numeric tolerance and every expected exception exactly as they are. "
+    "Do NOT delete assertions. You may ONLY fix syntax, imports, setup (object creation, fixtures, "
+    "variables) or the way the code under test is called. If the test cannot pass without changing "
+    "an expected value, return it with the assertions unchanged."
+)
+
 class PythonPromptTemplate(PromptTemplate):
     """
     Template para generar tests pytest a partir de código Python.
@@ -61,6 +82,7 @@ class PythonPromptTemplate(PromptTemplate):
         "- Do NOT include any comments (no # lines).\n"
         "- Use pytest. Cover: happy path, edge case, and expected exception.\n"
         "- Name tests as: test_<function_name>_<scenario>."
+        + _EXPECTED_FROM_SPEC_RULE
     )
 
     _USER_TEMPLATE = (
@@ -137,6 +159,7 @@ class JsPromptTemplate(PromptTemplate):
         "- Use Jest. Cover: happy path, edge case, and expected exception.\n"
         "- Use test() or describe()/it() blocks.\n"
         "- Name tests descriptively."
+        + _EXPECTED_FROM_SPEC_RULE
     )
 
     _USER_TEMPLATE = (
@@ -222,6 +245,7 @@ class JavaPromptTemplate(PromptTemplate):
         "- Instantiate the class under test inside each test method.\n"
         "- NEVER use Double.INFINITY — use Double.POSITIVE_INFINITY or Double.NEGATIVE_INFINITY instead.\n"
         "- NEVER use ExecutableAssert or any variable not declared in the current test method."
+        + _EXPECTED_FROM_SPEC_RULE
     )
 
     _USER_TEMPLATE = (
@@ -292,6 +316,7 @@ class IntegrationPromptTemplate(PromptTemplate):
         "- Assert with concrete expected values (e.g., assert promedio([1, 2, 3]) == 2.0).\n"
         "- Before including a test, verify: does it call a function from A? Does that function "
         "use B internally? If no → exclude it."
+        + _EXPECTED_FROM_SPEC_RULE
     )
 
     _USER_TEMPLATE = (
@@ -360,6 +385,7 @@ class JavaIntegrationPromptTemplate(PromptTemplate):
         "- Never reference variables not declared in the same @Test method.\n"
         "- Cover: happy path and edge cases involving the interaction between the two classes.\n"
         "- Start your response directly with '@Test'."
+        + _EXPECTED_FROM_SPEC_RULE
     )
 
     _USER_TEMPLATE = (
@@ -423,6 +449,7 @@ class JsIntegrationPromptTemplate(PromptTemplate):
         "- No mocks. Tests must exercise the real interaction between A and B.\n"
         "- Assert with concrete expected values (e.g., expect(promedio([1,2,3])).toBe(2)).\n"
         "- Use describe()/test() blocks."
+        + _EXPECTED_FROM_SPEC_RULE
     )
 
     _USER_TEMPLATE = (
@@ -479,6 +506,7 @@ class CorrectionPromptTemplate(PromptTemplate):
         "- Do NOT output the full test file — only the function.\n"
         "- The function must be valid pytest: start with 'def test_', use assert statements.\n"
         "- Return only the corrected test function, no explanations."
+        + _KEEP_ORACLES_RULE
     )
 
     _USER_TEMPLATE = (
@@ -507,6 +535,81 @@ class CorrectionPromptTemplate(PromptTemplate):
             module_signatures=module_signatures.strip() or "(no signatures available)",
         )
         return BuiltPrompt(system=self._SYSTEM, user=user)
+
+
+class JsCorrectionPromptTemplate(CorrectionPromptTemplate):
+    """Template para corregir un bloque test()/it() de Jest que falló."""
+
+    language = "javascript_correction"
+
+    _SYSTEM = (
+        "You are a JavaScript Jest test-fixing machine. "
+        "You output ONLY the corrected test block as raw JavaScript code. Nothing else.\n"
+        "ABSOLUTE RULES — never break these:\n"
+        "- NO markdown. Never use triple backticks (```) under any circumstances.\n"
+        "- NO explanations, NO introductory sentences, NO comments.\n"
+        "- Output ONLY the single corrected test(...) or it(...) block, with the SAME title.\n"
+        "- Do NOT wrap it in describe(). Do NOT output require() or import statements: "
+        "the file header already provides them.\n"
+        "- Use Jest expect() assertions."
+        + _KEEP_ORACLES_RULE
+    )
+
+    _USER_TEMPLATE = (
+        "Fix the following failing Jest test block.\n\n"
+        "// Failing test block:\n"
+        "{test_function_code}\n\n"
+        "// Error message:\n"
+        "{traceback}\n\n"
+        "// Module under test — function signatures:\n"
+        "{module_signatures}\n\n"
+        "OUTPUT RULES: return ONLY the corrected test(...) / it(...) block with the same title. "
+        "Raw JavaScript only. No markdown, no backticks, no explanations."
+    )
+
+
+class JavaCorrectionPromptTemplate(CorrectionPromptTemplate):
+    """Template para corregir un método @Test de JUnit 5 que falló."""
+
+    language = "java_correction"
+
+    _SYSTEM = (
+        "You are a Java JUnit 5 test-fixing machine. "
+        "You output ONLY the corrected @Test method as raw Java code. Nothing else.\n"
+        "ABSOLUTE RULES — never break these:\n"
+        "- NO markdown. Never use triple backticks (```) under any circumstances.\n"
+        "- NO explanations, NO introductory sentences, NO comments.\n"
+        "- Output ONLY the single corrected method, starting with '@Test', with the SAME method name.\n"
+        "- Do NOT output imports, the class declaration, fields or other methods.\n"
+        "- Use JUnit 5 assertions (assertEquals, assertTrue, assertThrows, ...) via the static import "
+        "already present. NEVER use JUnit 4 syntax.\n"
+        "- Instantiate the class under test inside the method."
+        + _KEEP_ORACLES_RULE
+    )
+
+    _USER_TEMPLATE = (
+        "Fix the following failing JUnit 5 test method.\n\n"
+        "// Failing test method:\n"
+        "{test_function_code}\n\n"
+        "// Error message:\n"
+        "{traceback}\n\n"
+        "// Source code of the class(es) under test:\n"
+        "{module_signatures}\n\n"
+        "OUTPUT RULES: return ONLY the corrected @Test method with the same name. "
+        "Raw Java only. No markdown, no backticks, no explanations."
+    )
+
+
+_CORRECTION_TEMPLATES = {
+    "python": CorrectionPromptTemplate(),
+    "javascript": JsCorrectionPromptTemplate(),
+    "java": JavaCorrectionPromptTemplate(),
+}
+
+
+def correction_template(language: str) -> "CorrectionPromptTemplate":
+    """Template de corrección para el lenguaje del test ('python', 'javascript', 'java')."""
+    return _CORRECTION_TEMPLATES[language]
 
 
 # Registro de templates disponibles. Para agregar un nuevo lenguaje:

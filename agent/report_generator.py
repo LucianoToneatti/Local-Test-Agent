@@ -23,6 +23,7 @@ REASON_LABELS = {
     "import_error": "error de import (no se intentó)",
     "intentos_agotados": "intentos agotados",
     "no_localizable": "no se pudo localizar el test en el archivo (no se intentó)",
+    "valor_esperado_modificado": "el modelo intentó cambiar el valor esperado",
 }
 
 
@@ -144,10 +145,8 @@ def generate(
             "",
         ]
         for tid, v in possible_bug_items:
-            expected = v.get("expected") or "?"
-            actual = v.get("actual") or "?"
             lines.append(f"- `{tid}`")
-            lines.append(f"  Esperado: `{expected}` — Obtenido: `{actual}`")
+            lines += [f"  {l}" for l in possible_bug_lines(v)]
 
     if discarded_files:
         lines += [
@@ -171,6 +170,19 @@ def report_filename(now: datetime.datetime, repo_name: str, provider: str | None
     def safe(text: str) -> str:
         return re.sub(r"[^\w.-]+", "-", text).strip("-") or "x"
     return f"{now.strftime('%Y-%m-%d_%H%M%S')}_{safe(repo_name)}_{safe(provider or 'sin-proveedor')}.md"
+
+
+def possible_bug_lines(info: dict) -> list[str]:
+    """Líneas de detalle de un posible bug (valores y, si corresponde, el cambio rechazado)."""
+    lines = []
+    if info.get("expected") or info.get("actual") or info.get("reason") is None:
+        lines.append(f"Esperado: `{info.get('expected') or '?'}` — Obtenido: `{info.get('actual') or '?'}`")
+    if info.get("reason") == "valor_esperado_modificado":
+        lines.append(f"Motivo: {REASON_LABELS['valor_esperado_modificado']} (corrección rechazada, "
+                     f"intento {len(info.get('attempts', []))})")
+        lines.append(f"Aserción original: `{info.get('original_assertion')}`")
+        lines.append(f"Propuesta del modelo: `{info.get('proposed_assertion')}`")
+    return lines
 
 
 def reason_label(info: dict) -> str:

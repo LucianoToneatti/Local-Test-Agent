@@ -18,11 +18,11 @@ import sys
 from pathlib import Path
 
 from agent.ast_extractor import extract
+from agent.correction_targets import JavaTarget, JsTarget
 from agent.llm_client import LLMClient
+from agent.oracles import find_violation
 from agent.repo_explorer import explore
-from prompts.prompt_builder import CorrectionPromptTemplate, clean_response
-
-_TEMPLATE = CorrectionPromptTemplate()
+from prompts.prompt_builder import clean_response, correction_template
 _MAX_ATTEMPTS = 3
 _MAX_AUTOCORRECT = 30
 
@@ -67,6 +67,7 @@ REASON_OUT_OF_CAP = "omitido_por_volumen"
 REASON_IMPORT = "import_error"
 REASON_EXHAUSTED = "intentos_agotados"
 REASON_NOT_LOCATED = "no_localizable"
+REASON_ORACLE_CHANGED = "valor_esperado_modificado"
 
 
 def autocorrect(results: dict, repo_path: str, client=None) -> dict:
@@ -218,52 +219,141 @@ def _mark_as_possible_bug(info: dict) -> dict:
 
 def _correct_test(client: LLMClient, test_id: str, info: dict, repo_path: str) -> dict:
     """
-    Intenta corregir un test_id fallido hasta _MAX_ATTEMPTS veces.
-    Retorna el dict de resultado actualizado con historial de intentos.
+    Intenta corregir un test fallido (Python, JS o Java) hasta _MAX_ATTEMPTS veces.
+
+    Cada intento: prompt de corrección del lenguaje (con el traceback más reciente)
+    -> limpiar la respuesta -> validar sintaxis -> verificar oráculos -> reemplazar
+    solo ese bloque en el archivo -> re-ejecutar solo ese test.
+
+    Protección de oráculos: si la corrección cambia un valor esperado, una entrada,
+    una tolerancia o una excepción esperada del test ORIGINAL (o borra la aserción),
+    se rechaza en el acto, no se toca el archivo y el test queda 'posible_bug' con
+    motivo 'valor_esperado_modificado'. Si se agotan los intentos, se restaura el
+    bloque original.
     """
     attempts = []
+    target = _target_for(test_id, info)
+    original = target.read_block() if target is not None else None
+    if original is None:
+        return {
+            "status": "sin_resolver",
+            "traceback": info.get("traceback"),
+            "reason": REASON_NOT_LOCATED,
+            "attempts": attempts,
+        }
+
+    template = correction_template(target.language)
+    signatures = target.signatures(repo_path)
     traceback = info.get("traceback") or ""
+    current = original
+    status = info["status"]
+    replaced = False
 
-    for attempt in range(_MAX_ATTEMPTS):
-        test_file, func_name = _split_test_id(test_id)
-        if test_file is None:
-            break
-
-        func_code = _extract_function(test_file, func_name)
-        if func_code is None:
-            break
-
-        module_sigs = _get_module_signatures(test_file, repo_path)
-
-        prompt = _TEMPLATE.build(
-            code=func_code,
-            traceback=traceback,
-            module_signatures=module_sigs,
-        )
+    for _ in range(_MAX_ATTEMPTS):
+        prompt = template.build(code=current, traceback=traceback, module_signatures=signatures)
         raw = client.generate(prompt.user, system=prompt.system)
-        corrected_code = clean_response(raw, strip_imports=True)
-
+        corrected_code = target.clean(raw)
         attempts.append({"traceback": traceback or None, "generated_code": corrected_code})
 
-        try:
-            ast.parse(corrected_code)
-        except SyntaxError:
+        if not target.syntax_ok(corrected_code):
             continue
 
-        _replace_function(test_file, func_name, corrected_code)
+        violation = find_violation(original, corrected_code, target.language)
+        if violation is not None:
+            if replaced:
+                target.replace_block(original)
+            orig_assert, proposed_assert = violation
+            expected, actual = _extract_assert_values(info.get("traceback") or "")
+            return {
+                "status": "posible_bug",
+                "traceback": info.get("traceback"),
+                "reason": REASON_ORACLE_CHANGED,
+                "expected": expected,
+                "actual": actual,
+                "original_assertion": orig_assert,
+                "proposed_assertion": proposed_assert,
+                "attempts": attempts,
+            }
 
-        new_status = _rerun_test(test_id)
-        if new_status == "passed":
+        target.replace_block(corrected_code)
+        replaced = True
+        status, new_traceback = target.rerun()
+        if status == "passed":
             return {"status": "passed", "traceback": None, "attempts": attempts}
+        traceback = new_traceback or traceback
+        current = corrected_code
 
-        info = {"status": new_status, "traceback": None}
-
+    if replaced:
+        target.replace_block(original)
     return {
         "status": "sin_resolver",
-        "traceback": info.get("traceback"),
+        "traceback": traceback or info.get("traceback"),
         "reason": REASON_EXHAUSTED if attempts else REASON_NOT_LOCATED,
         "attempts": attempts,
     }
+
+
+def _target_for(test_id: str, info: dict):
+    """Elige el adaptador según el test: Python (.py), JS (.js/.ts) o Java (Suite::metodo)."""
+    file_part = info.get("js_file") or test_id.split("::", 1)[0]
+    suffix = Path(file_part).suffix
+    if suffix == ".py":
+        return PythonTarget.from_result(test_id)
+    if suffix in (".js", ".ts") or "js_titles" in info:
+        return JsTarget.from_result(test_id, info)
+    if "::" in test_id and not suffix:
+        return JavaTarget.from_result(test_id, info)
+    return None
+
+
+class PythonTarget:
+    """Adaptador de pytest: función test_* en un archivo .py."""
+
+    language = "python"
+
+    def __init__(self, test_file: Path, func_name: str, test_id: str):
+        self.file = test_file
+        self.func = func_name
+        self.test_id = test_id
+
+    @classmethod
+    def from_result(cls, test_id: str):
+        test_file, func_name = _split_test_id(test_id)
+        return None if test_file is None else cls(test_file, func_name, test_id)
+
+    def read_block(self) -> str | None:
+        return _extract_function(self.file, self.func)
+
+    def clean(self, raw: str) -> str:
+        code = clean_response(raw, strip_imports=True)
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return code
+        funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+        if not funcs:
+            return code
+        chosen = next((f for f in funcs if f.name == self.func), funcs[0])
+        block = "\n".join(code.splitlines()[chosen.lineno - 1 - len(chosen.decorator_list):chosen.end_lineno])
+        if chosen.name != self.func:
+            block = re.sub(r"\bdef\s+" + re.escape(chosen.name) + r"\s*\(", f"def {self.func}(", block, count=1)
+        return block
+
+    def syntax_ok(self, code: str) -> bool:
+        try:
+            ast.parse(code)
+            return True
+        except SyntaxError:
+            return False
+
+    def replace_block(self, code: str) -> None:
+        _replace_function(self.file, self.func, code)
+
+    def rerun(self) -> tuple[str, str | None]:
+        return _rerun_test_with_traceback(self.test_id)
+
+    def signatures(self, repo_path: str) -> str:
+        return _get_module_signatures(self.file, repo_path)
 
 
 def _split_test_id(test_id: str):
@@ -353,6 +443,21 @@ def _get_module_signatures(test_file: Path, repo_path: str) -> str:
                 lines.append(f"def {func['name']}({params}): ...")
             return "\n".join(lines)
     return ""
+
+
+def _rerun_test_with_traceback(test_id: str) -> tuple[str, str | None]:
+    """Re-corre solo test_id con pytest. Retorna (status, traceback del nuevo fallo)."""
+    from agent.test_runner import _parse_output
+
+    cmd = [sys.executable, "-m", "pytest", "-v", test_id]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0:
+        return "passed", None
+    output = (result.stdout or "") + (result.stderr or "")
+    parsed = _parse_output(output)
+    info = parsed.get(test_id) or next(iter(parsed.values()), None)
+    status = "error" if "error" in output.lower() and not info else (info or {}).get("status", "failed")
+    return status, (info or {}).get("traceback") or output[-3000:] or None
 
 
 def _rerun_test(test_id: str) -> str:

@@ -3,7 +3,7 @@ Interfaz de usuario en terminal para Local-Test-Agent.
 Solo usa codigos ANSI estandar y caracteres ASCII — sin librerias externas.
 """
 
-from agent.report_generator import _last_traceback_line, reason_label
+from agent.report_generator import _last_traceback_line, possible_bug_lines, reason_label
 
 GREEN = "\033[32m"
 RED = "\033[31m"
@@ -114,10 +114,9 @@ def print_report_preview(final: dict) -> None:
     if bug_items:
         print(f"  {RED}Posibles bugs ({len(bug_items)}):{RESET}")
         for tid, v in bug_items:
-            expected = v.get("expected") or "?"
-            actual = v.get("actual") or "?"
             print(f"    {RED}[BUG]{RESET} {tid}")
-            print(f"          Esperado: {expected} — Obtenido: {actual}")
+            for line in possible_bug_lines(v):
+                print(f"          {line.replace('`', '')}")
 
     if unresolved_items:
         if bug_items:
