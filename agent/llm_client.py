@@ -17,7 +17,12 @@ from typing import Optional
 
 OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "deepseek-coder:6.7b"
-DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+# Modelo por defecto de Groq. llama-3.1-8b-instant fue retirado (404 desde 2026-12);
+# gpt-oss-20b es el modelo de texto disponible más rápido y con límites más holgados.
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
+# Ventana de contexto que se pide a Ollama en cada llamada. Sin fijarla, Ollama
+# carga el modelo con 4096 y recorta en silencio los prompts más largos.
+DEFAULT_OLLAMA_NUM_CTX = 8192
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 
@@ -30,9 +35,22 @@ class GroqAPIError(Exception):
 
 
 class OllamaClient:
-    def __init__(self, model: str = DEFAULT_OLLAMA_MODEL, base_url: str = OLLAMA_BASE_URL):
+    provider = "local"
+
+    def __init__(
+        self,
+        model: str = DEFAULT_OLLAMA_MODEL,
+        base_url: str = OLLAMA_BASE_URL,
+        num_ctx: int = DEFAULT_OLLAMA_NUM_CTX,
+    ):
         self.model = model
         self.base_url = base_url.rstrip("/")
+        self.num_ctx = num_ctx
+        # Uso de tokens: última llamada y máximo de la corrida (para el reporte).
+        self.last_prompt_tokens: int | None = None
+        self.last_output_tokens: int | None = None
+        self.max_prompt_tokens = 0
+        self.max_total_tokens = 0
 
     def generate(self, prompt: str, system: Optional[str] = None) -> str:
         """
@@ -45,6 +63,7 @@ class OllamaClient:
             "model": self.model,
             "prompt": prompt,
             "stream": False,
+            "options": {"num_ctx": self.num_ctx},
         }
         if system:
             payload["system"] = system
@@ -62,12 +81,30 @@ class OllamaClient:
             with urllib.request.urlopen(req) as resp:
                 body = resp.read().decode("utf-8")
                 result = json.loads(body)
+                self._record_usage(result)
                 return result["response"]
         except urllib.error.URLError as e:
             raise OllamaConnectionError(
                 f"No se pudo conectar con Ollama en {self.base_url}. "
                 "Verificá que el servicio esté corriendo (`ollama serve`)."
             ) from e
+
+    def _record_usage(self, result: dict) -> None:
+        """Guarda los tokens usados y avisa si la llamada llenó la ventana de contexto."""
+        prompt_tokens = result.get("prompt_eval_count")
+        output_tokens = result.get("eval_count")
+        self.last_prompt_tokens = prompt_tokens
+        self.last_output_tokens = output_tokens
+        if prompt_tokens is None:
+            return
+        total = prompt_tokens + (output_tokens or 0)
+        self.max_prompt_tokens = max(self.max_prompt_tokens, prompt_tokens)
+        self.max_total_tokens = max(self.max_total_tokens, total)
+        if total >= self.num_ctx * 0.95:
+            print(
+                f"[WARN] La llamada usó {total} de {self.num_ctx} tokens de contexto: "
+                "el prompt pudo quedar recortado. Probá con --num-ctx mayor."
+            )
 
     def is_available(self) -> bool:
         """Verifica que Ollama esté corriendo y el modelo esté cargado."""
@@ -105,6 +142,9 @@ def _parse_groq_retry_seconds(body: str) -> float:
 
 
 class GroqClient:
+    provider = "groq"
+    num_ctx = None
+
     def __init__(self, model: str = DEFAULT_GROQ_MODEL):
         self.model = model
 
@@ -145,13 +185,20 @@ class GroqClient:
             except urllib.error.HTTPError as e:
                 if e.code != 429:
                     body = e.read().decode("utf-8")
-                    raise GroqAPIError(f"Error de Groq API ({e.code}): {body}") from e
+                    hint = ""
+                    if e.code == 404 and "model" in body:
+                        hint = (
+                            f"\nEl modelo '{self.model}' no está disponible en Groq. "
+                            "Elegí otro con --model (lista: https://console.groq.com/docs/models)."
+                        )
+                    raise GroqAPIError(f"Error de Groq API ({e.code}): {body}{hint}") from e
                 body = e.read().decode("utf-8")
                 wait = _parse_groq_retry_seconds(body)
                 last_exc = GroqAPIError(
                     f"Error de Groq API (429): rate limit — intento {attempt + 1}/10"
                 )
                 if attempt < 9:
+                    print(f"[INFO] Groq 429 (límite de tasa): esperando {wait:.1f}s (intento {attempt + 1}/10)")
                     time.sleep(wait)
             except urllib.error.URLError as e:
                 raise GroqAPIError(f"No se pudo conectar con Groq: {e.reason}") from e
@@ -166,11 +213,14 @@ class GroqClient:
 LLMClient = OllamaClient
 
 
-def create_client(provider: str, model: Optional[str] = None):
-    """Retorna el cliente LLM correcto según el proveedor elegido."""
+def create_client(provider: str, model: Optional[str] = None, num_ctx: Optional[int] = None):
+    """Retorna el cliente LLM correcto según el proveedor elegido.
+
+    num_ctx solo aplica a Ollama (local); Groq usa la ventana fija de cada modelo.
+    """
     if provider == "groq":
         return GroqClient(model=model or DEFAULT_GROQ_MODEL)
-    return OllamaClient(model=model or DEFAULT_OLLAMA_MODEL)
+    return OllamaClient(model=model or DEFAULT_OLLAMA_MODEL, num_ctx=num_ctx or DEFAULT_OLLAMA_NUM_CTX)
 
 
 if __name__ == "__main__":

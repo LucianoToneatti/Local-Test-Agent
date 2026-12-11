@@ -165,3 +165,114 @@ def test_non_429_error_raises_immediately(monkeypatch):
         client.generate("hola")
 
     assert slept == []
+
+
+# ---------------------------------------------------------------------------
+# HU-22: modelo por defecto de Groq, num_ctx de Ollama, aviso 404
+# ---------------------------------------------------------------------------
+
+from agent.llm_client import (  # noqa: E402
+    DEFAULT_GROQ_MODEL,
+    DEFAULT_OLLAMA_NUM_CTX,
+    OllamaClient,
+    create_client,
+)
+
+
+def _ollama_ok(response: str, prompt_tokens: int, output_tokens: int):
+    resp = MagicMock()
+    resp.__enter__ = lambda s: s
+    resp.__exit__ = MagicMock(return_value=False)
+    resp.read.return_value = json.dumps({
+        "response": response,
+        "prompt_eval_count": prompt_tokens,
+        "eval_count": output_tokens,
+    }).encode("utf-8")
+    return resp
+
+
+def test_default_groq_model_is_gpt_oss_20b():
+    assert DEFAULT_GROQ_MODEL == "openai/gpt-oss-20b"
+    assert create_client("groq").model == "openai/gpt-oss-20b"
+
+
+def test_default_ollama_num_ctx_is_8192():
+    assert DEFAULT_OLLAMA_NUM_CTX == 8192
+    assert create_client("local").num_ctx == 8192
+
+
+def test_create_client_custom_num_ctx():
+    assert create_client("local", num_ctx=16384).num_ctx == 16384
+
+
+def test_ollama_sends_num_ctx_in_options(monkeypatch):
+    sent = {}
+
+    def fake_urlopen(req, **kwargs):
+        sent.update(json.loads(req.data.decode("utf-8")))
+        return _ollama_ok("ok", 100, 50)
+
+    monkeypatch.setattr("agent.llm_client.urllib.request.urlopen", fake_urlopen)
+    client = OllamaClient(num_ctx=8192)
+    assert client.generate("hola") == "ok"
+    assert sent["options"] == {"num_ctx": 8192}
+
+
+def test_ollama_records_token_usage(monkeypatch):
+    calls = [_ollama_ok("a", 300, 40), _ollama_ok("b", 120, 900)]
+    monkeypatch.setattr(
+        "agent.llm_client.urllib.request.urlopen", lambda req, **kw: calls.pop(0)
+    )
+    client = OllamaClient()
+    client.generate("x")
+    client.generate("y")
+    assert client.last_prompt_tokens == 120
+    assert client.max_prompt_tokens == 300
+    assert client.max_total_tokens == 1020
+
+
+def test_ollama_warns_when_context_is_full(monkeypatch, capsys):
+    monkeypatch.setattr(
+        "agent.llm_client.urllib.request.urlopen",
+        lambda req, **kw: _ollama_ok("a", 4000, 96),
+    )
+    OllamaClient(num_ctx=4096).generate("x")
+    assert "recortado" in capsys.readouterr().out
+
+
+def test_ollama_no_warning_when_context_has_room(monkeypatch, capsys):
+    monkeypatch.setattr(
+        "agent.llm_client.urllib.request.urlopen",
+        lambda req, **kw: _ollama_ok("a", 1000, 200),
+    )
+    OllamaClient(num_ctx=8192).generate("x")
+    assert "recortado" not in capsys.readouterr().out
+
+
+def test_groq_404_model_suggests_model_flag(monkeypatch):
+    err = _make_http_error(404, '{"error": {"message": "The model `x` does not exist"}}')
+    monkeypatch.setattr(
+        "agent.llm_client.urllib.request.urlopen",
+        lambda req, **kw: (_ for _ in ()).throw(err),
+    )
+    with pytest.raises(GroqAPIError, match="--model"):
+        GroqClient(model="x").generate("hola")
+
+
+def test_groq_429_prints_wait_notice(monkeypatch, capsys):
+    ok_resp = MagicMock()
+    ok_resp.__enter__ = lambda s: s
+    ok_resp.__exit__ = MagicMock(return_value=False)
+    ok_resp.read.return_value = _make_ok_response("ok")
+    calls = [_make_http_error(429, "try again in 2.0s"), ok_resp]
+
+    def fake_urlopen(req, **kwargs):
+        val = calls.pop(0)
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    monkeypatch.setattr("agent.llm_client.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("agent.llm_client.time.sleep", lambda s: None)
+    GroqClient().generate("hola")
+    assert "esperando 3.0s" in capsys.readouterr().out

@@ -14,7 +14,13 @@ from agent import report_generator, terminal_ui
 from agent.ast_extractor import extract
 from agent.autocorrector import autocorrect
 from agent.integration_generator import generate as generate_integration
-from agent.llm_client import OllamaConnectionError, create_client
+from agent.llm_client import (
+    DEFAULT_GROQ_MODEL,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_NUM_CTX,
+    OllamaConnectionError,
+    create_client,
+)
 from agent.repo_explorer import explore
 from agent.test_generator import generate as generate_unit
 from agent.test_runner import run as run_tests
@@ -44,7 +50,14 @@ def main() -> None:
         "--model",
         default=None,
         metavar="NOMBRE",
-        help="Nombre del modelo a usar. Default: deepseek-coder:6.7b (local) o llama-3.1-8b-instant (groq).",
+        help=f"Nombre del modelo a usar. Default: {DEFAULT_OLLAMA_MODEL} (local) o {DEFAULT_GROQ_MODEL} (groq).",
+    )
+    parser.add_argument(
+        "--num-ctx",
+        type=int,
+        default=DEFAULT_OLLAMA_NUM_CTX,
+        metavar="TOKENS",
+        help=f"Ventana de contexto de Ollama (solo --provider local). Default: {DEFAULT_OLLAMA_NUM_CTX}.",
     )
     args = parser.parse_args()
 
@@ -53,7 +66,9 @@ def main() -> None:
         terminal_ui.print_error(f"'{repo}' no es un directorio valido.")
         sys.exit(1)
 
-    client = create_client(args.provider, args.model)
+    client = create_client(args.provider, args.model, num_ctx=args.num_ctx)
+    ctx_info = f", num_ctx={client.num_ctx}" if client.num_ctx else ""
+    terminal_ui.print_step(f"Proveedor: {args.provider} — modelo: {client.model}{ctx_info}")
     if not client.is_available():
         if args.provider == "groq":
             terminal_ui.print_error(
@@ -64,7 +79,7 @@ def main() -> None:
             terminal_ui.print_error(
                 f"Ollama no disponible o modelo '{client.model}' no encontrado."
             )
-            print("    Ejecuta: ollama serve && ollama pull deepseek-coder:6.7b")
+            print(f"    Ejecuta: ollama serve && ollama pull {client.model}")
         sys.exit(1)
 
     terminal_ui.print_step(f"Analizando repositorio '{repo.name}'...")

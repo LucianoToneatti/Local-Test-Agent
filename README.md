@@ -187,7 +187,7 @@ python3 agent.py --repo ./examples_java --provider groq
 To use a more powerful model:
 
 ```bash
-python3 agent.py --repo ./examples --provider groq --model llama-3.3-70b-versatile
+python3 agent.py --repo ./examples --provider groq --model openai/gpt-oss-120b
 ```
 
 ### Free tier rate limits
@@ -201,9 +201,11 @@ Groq's free tier has a limit of **6000 tokens per minute (TPM)**. The agent auto
 | Provider | Default model | Alternatives |
 |-----------|---------------|--------------|
 | Local (Ollama) | `deepseek-coder:6.7b` | any model available in `ollama list` |
-| Cloud (Groq) | `llama-3.1-8b-instant` | `llama-3.3-70b-versatile`, `mixtral-8x7b-32768` |
+| Cloud (Groq) | `openai/gpt-oss-20b` | `openai/gpt-oss-120b` (check the current list at https://console.groq.com/docs/models) |
 
 Change the model with `--model model-name` in any mode.
+
+The local model runs with an explicit context window of **8192 tokens** (`num_ctx`; Ollama would otherwise load it with 4096 and silently truncate longer prompts). Change it with `--num-ctx N`. With `deepseek-coder:6.7b` on CPU, memory use is about 5.9 GB at 4096, and grows ~0.5 MiB per extra token of context (see the measurement in the thesis results). The agent prints a warning if a call fills the context window.
 
 ---
 
