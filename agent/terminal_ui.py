@@ -3,6 +3,8 @@ Interfaz de usuario en terminal para Local-Test-Agent.
 Solo usa codigos ANSI estandar y caracteres ASCII — sin librerias externas.
 """
 
+from agent.report_generator import reason_label
+
 GREEN = "\033[32m"
 RED = "\033[31m"
 YELLOW = "\033[33m"
@@ -128,7 +130,9 @@ def print_report_preview(final: dict) -> None:
                 if attempts_list and isinstance(attempts_list[0], dict):
                     tb = attempts_list[0].get("traceback")
             last_line = _last_traceback_line(tb)
+            n_attempts = len(v.get("attempts", []))
             print(f"    {YELLOW}[WARN]{RESET} {tid}")
+            print(f"           Motivo: {reason_label(v)} — intentos: {n_attempts}")
             print(f"           {last_line}")
 
     print(f"{BOLD}+---------------------------+{RESET}\n")

@@ -25,7 +25,7 @@ Automatic unit and integration test generation agent for **Python, JavaScript/Ty
        ↓
 4. FIX         Resends failing tests to the LLM with the traceback (up to 3 attempts)
        ↓
-5. REPORT      Writes reporte.md with passed, unresolved, possible bugs, and coverage
+5. REPORT      Writes reportes/<date_time>_<repo>_<provider>.md (and reporte.md, a copy of the latest)
 ```
 
 ---
@@ -327,7 +327,7 @@ v1.0
 
 ## Generated files
 
-The agent writes the tests to `tests_generados/` and the report to `reporte.md`:
+The agent deletes `tests_generados/` at the start of each run, writes the new tests there, and saves the report to `reportes/<YYYY-MM-DD_HHMMSS>_<repo>_<provider>.md` (never overwritten; `reporte.md` is a copy of the latest):
 
 **Unit tests:**
 - Python: `tests_generados/unit/test_<module>.py`
@@ -339,7 +339,7 @@ The agent writes the tests to `tests_generados/` and the report to `reporte.md`:
 - JavaScript/TypeScript: `tests_generados/integration/<a>_<b>.test.js`
 - Java: `tests_generados/integration/src/test/java/<A><B>IntegrationTest.java`
 
-**Report:** `reporte.md` with date, duration, coverage, summary table, failed tests, unresolved tests, and detected possible bugs.
+**Report:** date, provider and model, duration, coverage, summary table, tests passed before autocorrection and tests fixed by it, failed tests, unresolved tests with their reason (outside the autocorrection cap, import error, attempts exhausted, test not locatable) and real number of LLM attempts, detected possible bugs, and generated test files discarded because they contained no tests.
 
 ---
 
@@ -367,7 +367,8 @@ Local-Test-Agent/
 ├── context/                     # Design notes and technical decisions
 ├── agent.py                     # CLI entry point
 ├── install.sh                   # Installation script
-└── reporte.md                   # Report from the last run
+├── reportes/                    # One report per run
+└── reporte.md                   # Copy of the latest report
 ```
 
 ---

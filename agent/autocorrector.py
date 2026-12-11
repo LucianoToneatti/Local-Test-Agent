@@ -27,21 +27,36 @@ _MAX_ATTEMPTS = 3
 _MAX_AUTOCORRECT = 30
 
 # Patrones para detectar comparaciones de valores en AssertionError.
-# Grupo 1 = valor izquierdo/esperado, Grupo 2 = valor derecho/obtenido.
+# Cada patrón indica qué grupo es el valor esperado y cuál el obtenido:
+#   "pytest_assert"  -> assert <obtenido> == <esperado> (convención assert f(x) == valor;
+#                       se invierte si el traceback muestra que la llamada está a la derecha)
+#   "actual_first"   -> grupo 1 = obtenido, grupo 2 = esperado
+#   "expected_first" -> grupo 1 = esperado, grupo 2 = obtenido
 _ASSERT_VALUE_PATTERNS = [
-    # pytest línea de detalle: "E       assert 12 == 11" (con o sin prefijo "E")
-    re.compile(r'^E\s+assert\s+(.+?)\s*==\s*(.+)$', re.MULTILINE),
+    # pytest línea de detalle: "E       assert 12 == 11"
+    (re.compile(r'^E\s+assert\s+(.+?)\s*==\s*(.+)$', re.MULTILINE), "pytest_assert"),
     # pytest inline: "AssertionError: assert 4 == 5"
-    re.compile(r'AssertionError:\s*assert\s+(.+?)\s*==\s*(.+)', re.IGNORECASE),
-    # JUnit:   "expected: <4> but was: <5>"
-    re.compile(r'expected:\s*<([^>]+)>\s*but was:\s*<([^>]+)>', re.IGNORECASE),
+    (re.compile(r'AssertionError:\s*assert\s+(.+?)\s*==\s*(.+)', re.IGNORECASE), "pytest_assert"),
+    # JUnit assertEquals(expected, actual): "expected: <4> but was: <5>"
+    (re.compile(r'expected:\s*<([^>]+)>\s*but was:\s*<([^>]+)>', re.IGNORECASE), "expected_first"),
     # pytest approx: "Obtained: 50.0" + "Expected: 25.0"
-    re.compile(r'Obtained:\s*(.+?)\n\s*Expected:\s*(.+)', re.IGNORECASE),
+    (re.compile(r'Obtained:\s*(.+?)\n\s*Expected:\s*(.+)', re.IGNORECASE), "actual_first"),
     # genérico: "expected 4 but was 5" / "expected 4 got 5"
-    re.compile(r'expected:?\s+(.+?)\s+(?:but was|got|actual):?\s+(.+)', re.IGNORECASE),
-    # AssertionError con !=: "AssertionError: 4 != 5"
-    re.compile(r'AssertionError:\s*(.+?)\s*!=\s*(.+)', re.IGNORECASE),
+    (re.compile(r'expected:?\s+(.+?)\s+(?:but was|got|actual):?\s+(.+)', re.IGNORECASE), "expected_first"),
+    # AssertionError con !=: "AssertionError: 4 != 5" (unittest assertEqual(first, second))
+    (re.compile(r'AssertionError:\s*(.+?)\s*!=\s*(.+)', re.IGNORECASE), "expected_first"),
 ]
+
+# pytest explica de dónde sale cada valor: "+  where 4 = restar(-1, -5)"
+_PYTEST_WHERE_PAT = re.compile(r'^E?\s*\+\s*where\s+(.+?)\s+=\s+\S', re.MULTILINE)
+# Línea fuente del assert que falló: ">       assert restar(-1, -5) == -4"
+_PYTEST_SOURCE_PAT = re.compile(r'^>\s+assert\s+(.+?)\s*==\s*(.+)$', re.MULTILINE)
+
+# Motivos por los que un test queda sin_resolver (se muestran en el reporte).
+REASON_OUT_OF_CAP = "omitido_por_volumen"
+REASON_IMPORT = "import_error"
+REASON_EXHAUSTED = "intentos_agotados"
+REASON_NOT_LOCATED = "no_localizable"
 
 
 def autocorrect(results: dict, repo_path: str, client=None) -> dict:
@@ -56,42 +71,47 @@ def autocorrect(results: dict, repo_path: str, client=None) -> dict:
 
     Returns:
         Dict con mismo formato que results. Posibles status finales:
-        - 'passed':       corregido exitosamente.
-        - 'sin_resolver': agotó 3 intentos sin éxito.
+        - 'passed':       corregido exitosamente (incluye 'attempts').
+        - 'sin_resolver': no se pudo corregir. Incluye 'reason' (ver REASON_*)
+                          y 'attempts' (intentos reales con el LLM, puede ser []).
         - 'posible_bug':  AssertionError con valores concretos — no se intenta
                           corrección. Incluye campos 'expected' y 'actual'.
         No modifica tests que ya tenían status 'passed'.
+
+    Orden: primero se clasifica cada fallido (error de import / posible bug /
+    corregible) y recién después se aplica el tope de _MAX_AUTOCORRECT, solo
+    sobre los corregibles. Los de import y los posibles bugs no ocupan lugar.
     """
     if client is None:
         client = LLMClient()
     final = dict(results)
 
-    failed_ids = [
-        tid for tid, info in results.items()
-        if info["status"] in ("failed", "error")
-    ]
-    to_correct = set(failed_ids[:_MAX_AUTOCORRECT])
-
+    correctable = []
     for test_id, info in results.items():
         if info["status"] not in ("failed", "error"):
             continue
-
-        if test_id not in to_correct:
+        if _is_import_error(info.get("traceback")):
             final[test_id] = {
                 "status": "sin_resolver",
                 "traceback": info.get("traceback"),
-                "reason": "omitido_por_volumen",
-            }
-        elif _is_import_error(info.get("traceback")):
-            final[test_id] = {
-                "status": "sin_resolver",
-                "traceback": info.get("traceback"),
-                "reason": "import_error",
+                "reason": REASON_IMPORT,
+                "attempts": [],
             }
         elif _classify_error(info.get("traceback")) == "posible_bug":
             final[test_id] = _mark_as_possible_bug(info)
         else:
-            final[test_id] = _correct_test(client, test_id, info, repo_path)
+            correctable.append(test_id)
+
+    for test_id in correctable[_MAX_AUTOCORRECT:]:
+        final[test_id] = {
+            "status": "sin_resolver",
+            "traceback": results[test_id].get("traceback"),
+            "reason": REASON_OUT_OF_CAP,
+            "attempts": [],
+        }
+
+    for test_id in correctable[:_MAX_AUTOCORRECT]:
+        final[test_id] = _correct_test(client, test_id, results[test_id], repo_path)
 
     return final
 
@@ -133,11 +153,42 @@ def _extract_assert_values(traceback: str) -> tuple[str | None, str | None]:
     Intenta extraer (expected, actual) de un traceback con AssertionError.
     Retorna (None, None) si no encuentra el patrón.
     """
-    for pattern in _ASSERT_VALUE_PATTERNS:
+    for pattern, order in _ASSERT_VALUE_PATTERNS:
         m = pattern.search(traceback)
-        if m:
-            return m.group(1).strip(), m.group(2).strip()
+        if not m:
+            continue
+        first, second = m.group(1).strip(), m.group(2).strip()
+        if order == "expected_first":
+            return first, second
+        if order == "actual_first":
+            return second, first
+        # pytest_assert: por convención "assert <obtenido> == <esperado>"
+        if _pytest_call_is_on_right(traceback, first, second):
+            return first, second
+        return second, first
     return None, None
+
+
+def _pytest_call_is_on_right(traceback: str, left_val: str, right_val: str) -> bool:
+    """
+    Decide si en 'assert A == B' el valor calculado (la llamada) es B.
+
+    1. pytest agrega '+  where <valor> = <expresión>' para los valores calculados:
+       si solo el valor derecho aparece ahí, la llamada está a la derecha.
+    2. Si no hay 'where', mira la línea fuente '>   assert ... == ...': la llamada
+       está a la derecha si solo el lado derecho contiene paréntesis.
+    """
+    where_vals = {v.strip() for v in _PYTEST_WHERE_PAT.findall(traceback)}
+    if where_vals:
+        if right_val in where_vals and left_val not in where_vals:
+            return True
+        if left_val in where_vals:
+            return False
+    src = _PYTEST_SOURCE_PAT.search(traceback)
+    if src:
+        left_src, right_src = src.group(1), src.group(2)
+        return "(" in right_src and "(" not in left_src
+    return False
 
 
 def _mark_as_possible_bug(info: dict) -> dict:
@@ -158,6 +209,7 @@ def _correct_test(client: LLMClient, test_id: str, info: dict, repo_path: str) -
     Retorna el dict de resultado actualizado con historial de intentos.
     """
     attempts = []
+    traceback = info.get("traceback") or ""
 
     for attempt in range(_MAX_ATTEMPTS):
         test_file, func_name = _split_test_id(test_id)
@@ -169,7 +221,6 @@ def _correct_test(client: LLMClient, test_id: str, info: dict, repo_path: str) -
             break
 
         module_sigs = _get_module_signatures(test_file, repo_path)
-        traceback = info.get("traceback") or ""
 
         prompt = _TEMPLATE.build(
             code=func_code,
@@ -194,7 +245,12 @@ def _correct_test(client: LLMClient, test_id: str, info: dict, repo_path: str) -
 
         info = {"status": new_status, "traceback": None}
 
-    return {"status": "sin_resolver", "traceback": info.get("traceback"), "attempts": attempts}
+    return {
+        "status": "sin_resolver",
+        "traceback": info.get("traceback"),
+        "reason": REASON_EXHAUSTED if attempts else REASON_NOT_LOCATED,
+        "attempts": attempts,
+    }
 
 
 def _split_test_id(test_id: str):

@@ -817,3 +817,68 @@ def test_generate_java_block_valid():
         client.generate.return_value = VALID_JAVA_BLOCK
         result = _generate_block(client, source_lines, _make_unit("suma"), "Calculadora", "Calculadora", language="java")
     assert not result.startswith("# ERROR")
+
+
+# ---------------------------------------------------------------------------
+# HU-21: rechazar archivos de test generados que no contienen ningún test
+# ---------------------------------------------------------------------------
+
+from agent.test_generator import contains_tests  # noqa: E402
+
+_REIMPLEMENTACION = (
+    "def promedio(valores):\n    return sum(valores) / len(valores)\n\n"
+    "def varianza(valores):\n    m = promedio(valores)\n    return sum((v - m) ** 2 for v in valores)\n"
+)
+
+
+@pytest.mark.parametrize("code, language, expected", [
+    ("def test_f():\n    assert True\n", "python", True),
+    ("class TestX:\n    def test_a(self):\n        assert 1\n", "python", True),
+    (_REIMPLEMENTACION, "python", False),
+    ("# ERROR: no se pudo generar tests para f", "python", False),
+    ("def test_f(:", "python", False),
+    ("test('a', () => { expect(1).toBe(1); });", "javascript", True),
+    ("describe('x', () => { it('a', () => {}); });", "javascript", True),
+    ("test.each([[1]])('a %i', (n) => {});", "javascript", True),
+    ("function submit(x) { return x; }\nconst y = submit(2);", "javascript", False),
+    ("// ERROR: no se pudo generar", "javascript", False),
+    ("@Test\nvoid testA() {}", "java", True),
+    ("// ERROR: no se pudo generar test de integración", "java", False),
+])
+def test_contains_tests(code, language, expected):
+    assert contains_tests(code, language) is expected
+
+
+def test_generate_block_python_rejects_code_without_tests():
+    client = MagicMock()
+    client.generate.return_value = _REIMPLEMENTACION
+    block = _generate_block(client, ["def promedio(v): ..."], _make_unit("promedio"), "m", None)
+    assert block.startswith("# ERROR")
+    assert client.generate.call_count == 2
+
+
+def test_generate_discards_python_file_without_tests(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "calc.py").write_text("def suma(a, b):\n    return a + b\n")
+    monkeypatch.chdir(tmp_path)
+    client = MagicMock()
+    client.generate.return_value = _REIMPLEMENTACION
+    ast_result = {"calc.py": {"functions": [{"name": "suma", "params": ["a", "b"], "_lineno": 1, "_end_lineno": 2}],
+                              "classes": [], "imports": []}}
+    discarded = generate(str(repo), ast_result, client=client)
+    assert discarded == [{"file": "tests_generados/unit/test_calc.py", "reason": "no contiene ningún test"}]
+    assert not (tmp_path / "tests_generados" / "unit" / "test_calc.py").exists()
+
+
+def test_generate_returns_empty_list_when_all_files_have_tests(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "calc.py").write_text("def suma(a, b):\n    return a + b\n")
+    monkeypatch.chdir(tmp_path)
+    client = MagicMock()
+    client.generate.return_value = VALID_CODE
+    ast_result = {"calc.py": {"functions": [{"name": "suma", "params": ["a", "b"], "_lineno": 1, "_end_lineno": 2}],
+                              "classes": [], "imports": []}}
+    assert generate(str(repo), ast_result, client=client) == []
+    assert (tmp_path / "tests_generados" / "unit" / "test_calc.py").exists()

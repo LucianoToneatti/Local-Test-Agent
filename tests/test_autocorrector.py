@@ -296,10 +296,11 @@ def test_classify_error_assert_equal_values_is_corregible():
 # ---------------------------------------------------------------------------
 
 def test_extract_assert_values_pytest_style():
+    # assert <obtenido> == <esperado>: sumar(2,3) devolvió 4, el test esperaba 5
     tb = "def test_f():\n>       assert sumar(2,3) == 5\nE       assert 4 == 5\n\ntest.py:1: AssertionError"
     expected, actual = _extract_assert_values(tb)
-    assert expected == "4"
-    assert actual == "5"
+    assert expected == "5"
+    assert actual == "4"
 
 
 def test_extract_assert_values_junit_style():
@@ -347,8 +348,9 @@ def test_autocorrect_possible_bug_stores_expected_actual(tmp_path):
     with patch("agent.autocorrector.LLMClient"):
         final = autocorrect(results, str(tmp_path))
 
-    assert final[test_id]["expected"] == "4"
-    assert final[test_id]["actual"] == "5"
+    # "assert 4 == 5" de pytest: 4 es lo obtenido, 5 lo esperado
+    assert final[test_id]["expected"] == "5"
+    assert final[test_id]["actual"] == "4"
 
 
 def test_autocorrect_possible_bug_not_attempted(tmp_path):
@@ -385,3 +387,90 @@ def test_autocorrect_assert_no_values_still_corrected(tmp_path):
         final = autocorrect(results, str(tmp_path))
 
     assert final[test_id]["status"] == "passed"
+
+
+# ---------------------------------------------------------------------------
+# HU-21: etiquetas Esperado/Obtenido en pytest, tope después de clasificar, motivos
+# ---------------------------------------------------------------------------
+
+import agent.autocorrector as ac  # noqa: E402
+
+
+def test_extract_assert_values_real_case_restar():
+    # Caso real de la validación: restar(-1,-5) devuelve 4, el test esperaba -4
+    tb = (
+        "    def test_restar_negative():\n"
+        ">       assert restar(-1, -5) == -4\n"
+        "E       assert 4 == -4\n"
+        "E        +  where 4 = restar(-1, -5)\n"
+    )
+    assert _extract_assert_values(tb) == ("-4", "4")
+
+
+def test_extract_assert_values_call_on_right_uses_where():
+    tb = (
+        ">       assert -4 == restar(-1, -5)\n"
+        "E       assert -4 == 4\n"
+        "E        +  where 4 = restar(-1, -5)\n"
+    )
+    assert _extract_assert_values(tb) == ("-4", "4")
+
+
+def test_extract_assert_values_call_on_right_uses_source_line():
+    tb = ">       assert 5 == sumar(2, 3)\nE       assert 5 == 4\n"
+    assert _extract_assert_values(tb) == ("5", "4")
+
+
+def test_extract_assert_values_approx_obtained_expected():
+    tb = "AssertionError\nObtained: 50.0\nExpected: 25.0 ± 2.5e-05"
+    expected, actual = _extract_assert_values(tb)
+    assert actual == "50.0"
+    assert expected.startswith("25.0")
+
+
+def _failing(tb):
+    return {"status": "failed", "traceback": tb}
+
+
+def test_cap_applies_after_classification(monkeypatch):
+    """Los de import y los posibles bugs no ocupan lugar del tope."""
+    monkeypatch.setattr(ac, "_MAX_AUTOCORRECT", 2)
+    corrected = []
+    monkeypatch.setattr(
+        ac, "_correct_test",
+        lambda client, tid, info, repo: corrected.append(tid) or {"status": "passed", "traceback": None, "attempts": [{}]},
+    )
+    results = {
+        "a::imp1": _failing("ModuleNotFoundError: No module named 'x'"),
+        "a::imp2": _failing("ImportError: cannot import name 'y'"),
+        "a::bug": _failing("expected: <4> but was: <5>"),
+        "a::c1": _failing("NameError: name 'z' is not defined"),
+        "a::c2": _failing("TypeError: bad"),
+        "a::c3": _failing("TypeError: worse"),
+    }
+    final = autocorrect(results, ".", client=MagicMock())
+    assert corrected == ["a::c1", "a::c2"]
+    assert final["a::imp1"]["reason"] == "import_error"
+    assert final["a::bug"]["status"] == "posible_bug"
+    assert final["a::c3"] == {
+        "status": "sin_resolver", "traceback": "TypeError: worse",
+        "reason": "omitido_por_volumen", "attempts": [],
+    }
+
+
+def test_unlocatable_test_has_reason_and_zero_attempts():
+    client = MagicMock()
+    final = autocorrect({"no/existe.py::test_x": _failing("NameError: q")}, ".", client=client)
+    assert final["no/existe.py::test_x"]["reason"] == "no_localizable"
+    assert final["no/existe.py::test_x"]["attempts"] == []
+    client.generate.assert_not_called()
+
+
+def test_exhausted_attempts_reason(tmp_path):
+    f = _make_test_file(tmp_path, "def test_suma():\n    assert 1 + 1 == 3\n")
+    test_id = f"{f}::test_suma"
+    client = MagicMock()
+    client.generate.return_value = "def test_suma(:"  # siempre inválido
+    final = autocorrect({test_id: _failing("NameError: q")}, str(tmp_path), client=client)
+    assert final[test_id]["reason"] == "intentos_agotados"
+    assert len(final[test_id]["attempts"]) == 3

@@ -6,6 +6,12 @@ import agent.report_generator as rg
 from agent.report_generator import _last_traceback_line
 
 
+@pytest.fixture(autouse=True)
+def _isolated_reports_dir(tmp_path, monkeypatch):
+    """Ningún test escribe en reportes/ real del agente."""
+    monkeypatch.setattr(rg, "_REPORTS_DIR", tmp_path / "reportes")
+
+
 # ---------------------------------------------------------------------------
 # Tests de _last_traceback_line
 # ---------------------------------------------------------------------------
@@ -154,7 +160,7 @@ def test_generate_unresolved_section_shows_attempt_count(tmp_path, monkeypatch):
     }
     rg.generate(results, "myrepo", 1.0)
     content = output_file.read_text()
-    assert "(3 intentos agotados)" in content
+    assert "Motivo: intentos agotados — intentos con el LLM: 3" in content
 
 
 def test_generate_passed_not_listed_individually(tmp_path, monkeypatch):
@@ -316,3 +322,69 @@ def test_generate_summary_counts_possible_bug(tmp_path, monkeypatch):
     assert "| Posible bug | 1 |" in content
     assert "| Sin resolver | 1 |" in content
     assert "**Total:** 3 tests" in content
+
+
+# ---------------------------------------------------------------------------
+# HU-21: reporte por corrida, modelo, motivos e intentos reales
+# ---------------------------------------------------------------------------
+
+import datetime  # noqa: E402
+
+_NOW = datetime.datetime(2026, 12, 10, 21, 5, 9)
+
+
+def test_generate_saves_timestamped_report_and_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(rg, "_OUTPUT_PATH", tmp_path / "reporte.md")
+    path = rg.generate({}, "examples_js", 1.0, provider="groq", model="openai/gpt-oss-20b", now=_NOW)
+    assert path == tmp_path / "reportes" / "2026-12-10_210509_examples_js_groq.md"
+    assert path.read_text() == (tmp_path / "reporte.md").read_text()
+
+
+def test_generate_does_not_overwrite_previous_reports(tmp_path, monkeypatch):
+    monkeypatch.setattr(rg, "_OUTPUT_PATH", tmp_path / "reporte.md")
+    p1 = rg.generate({}, "repo", 1.0, provider="local", now=_NOW)
+    p2 = rg.generate({}, "repo", 2.0, provider="local", now=_NOW + datetime.timedelta(seconds=1))
+    assert p1 != p2 and p1.exists() and p2.exists()
+
+
+def test_report_filename_sanitizes_names():
+    name = rg.report_filename(_NOW, "mi repo/raro", None)
+    assert name == "2026-12-10_210509_mi-repo-raro_sin-proveedor.md"
+
+
+def test_generate_header_shows_provider_model_and_num_ctx(tmp_path, monkeypatch):
+    out = tmp_path / "reporte.md"
+    monkeypatch.setattr(rg, "_OUTPUT_PATH", out)
+    rg.generate({}, "repo", 1.0, provider="local", model="deepseek-coder:6.7b", num_ctx=8192, now=_NOW)
+    assert "**Proveedor:** local — **Modelo:** deepseek-coder:6.7b — **num_ctx:** 8192" in out.read_text()
+
+
+def test_generate_shows_initial_passed_and_corrected(tmp_path, monkeypatch):
+    out = tmp_path / "reporte.md"
+    monkeypatch.setattr(rg, "_OUTPUT_PATH", out)
+    rg.generate({}, "repo", 1.0, initial_passed=10, corrected=3, now=_NOW)
+    assert "**Aprobados antes de la autocorrección:** 10 — **corregidos por el autocorrector:** 3" in out.read_text()
+
+
+@pytest.mark.parametrize("reason, n, label", [
+    ("omitido_por_volumen", 0, "fuera del tope de autocorrección (no se intentó)"),
+    ("import_error", 0, "error de import (no se intentó)"),
+    ("intentos_agotados", 3, "intentos agotados"),
+    ("no_localizable", 0, "no se pudo localizar el test en el archivo (no se intentó)"),
+])
+def test_generate_unresolved_shows_reason_and_real_attempts(tmp_path, monkeypatch, reason, n, label):
+    out = tmp_path / "reporte.md"
+    monkeypatch.setattr(rg, "_OUTPUT_PATH", out)
+    attempts = [{"traceback": "E", "generated_code": "x"}] * n
+    results = {"t::a": {"status": "sin_resolver", "traceback": "boom", "reason": reason, "attempts": attempts}}
+    rg.generate(results, "repo", 1.0, now=_NOW)
+    assert f"Motivo: {label} — intentos con el LLM: {n}" in out.read_text()
+
+
+def test_generate_lists_discarded_files(tmp_path, monkeypatch):
+    out = tmp_path / "reporte.md"
+    monkeypatch.setattr(rg, "_OUTPUT_PATH", out)
+    rg.generate({}, "repo", 1.0, discarded_files=[{"file": "unit/test_x.py", "reason": "no contiene ningún test"}], now=_NOW)
+    content = out.read_text()
+    assert "## Archivos de test descartados" in content
+    assert "- `unit/test_x.py`: no contiene ningún test" in content

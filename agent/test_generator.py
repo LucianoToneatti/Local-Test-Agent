@@ -28,6 +28,37 @@ _JS_EXTENSIONS = {'.js', '.ts'}
 _JAVA_EXTENSIONS = {'.java'}
 
 
+_JS_TEST_CALL = re.compile(r"(?<![\w$.])(?:test|it)(?:\.\w+)?\s*\(")
+_JAVA_TEST_ANNOTATION = re.compile(r"@(?:org\.junit\.jupiter\.api\.)?Test\b")
+NO_TESTS_REASON = "no contiene ningún test"
+
+
+def contains_tests(code: str, language: str) -> bool:
+    """
+    Indica si un fragmento o archivo de test generado contiene al menos un test.
+
+    - python:     alguna función test_* (a nivel módulo o dentro de una clase).
+    - javascript: alguna llamada test(...) / it(...) (incluye test.each, it.only...).
+    - java:       algún método anotado con @Test.
+    Sirve para rechazar respuestas del LLM que son código válido pero no son tests
+    (p. ej. una reimplementación del módulo).
+    """
+    if language == "python":
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return False
+        return any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
+            for node in ast.walk(tree)
+        )
+    if language == "javascript":
+        return bool(_JS_TEST_CALL.search(code))
+    if language == "java":
+        return bool(_JAVA_TEST_ANNOTATION.search(code)) and "void" in code
+    return True
+
+
 def _detect_language(rel_path: str) -> str:
     suffix = Path(rel_path).suffix
     if suffix in _JAVA_EXTENSIONS:
@@ -35,7 +66,7 @@ def _detect_language(rel_path: str) -> str:
     return "javascript" if suffix in _JS_EXTENSIONS else "python"
 
 
-def generate(repo_path: str, ast_result: dict, progress_callback=None, client=None) -> None:
+def generate(repo_path: str, ast_result: dict, progress_callback=None, client=None) -> list[dict]:
     """
     Genera tests unitarios para todas las funciones y métodos del ast_result.
 
@@ -46,11 +77,16 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
         progress_callback: Callable opcional con firma (current, total, label).
                            Se llama despues de procesar cada archivo.
         client: Cliente LLM a usar. Si es None crea OllamaClient() por defecto.
+
+    Returns:
+        Lista de archivos de test descartados por no contener ningún test,
+        como dicts {'file': ruta, 'reason': motivo}. Esos archivos no se escriben.
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     if client is None:
         client = LLMClient()
     repo = Path(repo_path).expanduser().resolve()
+    discarded: list[dict] = []
     has_python = False
     has_js = False
     has_java = False
@@ -63,7 +99,7 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
 
         if language == "java":
             has_java = True
-            _generate_java_tests(client, repo, rel_path, file_info)
+            discarded += _generate_java_tests(client, repo, rel_path, file_info)
         else:
             if language == "python":
                 has_python = True
@@ -81,7 +117,11 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
                     import_path = Path(rel_path).with_suffix("").as_posix().replace("/", ".")
                     header = _build_import_header(import_path, file_info)
                     out_file = OUTPUT_DIR / f"test_{stem}.py"
-                out_file.write_text(header + "\n\n" + "\n\n".join(blocks) + "\n")
+                content = header + "\n\n" + "\n\n".join(blocks) + "\n"
+                if contains_tests(content, language):
+                    out_file.write_text(content)
+                else:
+                    discarded.append(discard(out_file))
 
         if progress_callback:
             progress_callback(idx, total, Path(rel_path).name)
@@ -95,6 +135,14 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
         _write_java_pom()
         if shutil.which("mvn"):
             _compile_and_fix_java(client, OUTPUT_DIR)
+
+    return discarded
+
+
+def discard(out_file: Path, reason: str = NO_TESTS_REASON) -> dict:
+    """Registra (y avisa por consola) un archivo de test generado que no se escribe."""
+    print(f"[WARN] {out_file}: descartado, {reason}")
+    return {"file": str(out_file), "reason": reason}
 
 
 def _build_import_header(module_name: str, file_info: dict) -> str:
@@ -224,18 +272,11 @@ def _generate_block(
         raw = client.generate(prompt.user, system=prompt.system)
         code = clean_response(raw, strip_imports=True, language=language)
 
-        if language == "javascript":
-            if "test(" in code or "describe(" in code or "it(" in code:
-                return code
-        elif language == "java":
+        if language == "java":
             if _is_embeddable_java_block(code, class_name):
                 return code
-        else:
-            try:
-                ast.parse(code)
-                return code
-            except SyntaxError:
-                pass
+        elif contains_tests(code, language):
+            return code
 
         if attempt == 0:
             continue
@@ -391,11 +432,15 @@ def _compile_and_fix_java(client: LLMClient, maven_root: Path) -> None:
                 file_path.write_text(fixed, encoding="utf-8")
 
 
-def _generate_java_tests(client: LLMClient, repo: Path, rel_path: str, file_info: dict) -> None:
-    """Genera un archivo <ClassName>Test.java por cada clase en el archivo fuente."""
+def _generate_java_tests(client: LLMClient, repo: Path, rel_path: str, file_info: dict) -> list[dict]:
+    """Genera un archivo <ClassName>Test.java por cada clase en el archivo fuente.
+
+    Retorna los archivos descartados por no tener ningún método @Test válido.
+    """
+    discarded: list[dict] = []
     source_lines = _read_source_lines(repo, rel_path)
     if source_lines is None:
-        return
+        return discarded
 
     _JAVA_TEST_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -423,9 +468,12 @@ def _generate_java_tests(client: LLMClient, repo: Path, rel_path: str, file_info
             seen_method_names.update(names)
             blocks.append(block)
 
+        out_file = _JAVA_TEST_DIR / f"{class_name}Test.java"
         if blocks:
-            out_file = _JAVA_TEST_DIR / f"{class_name}Test.java"
             out_file.write_text(_build_java_test_file(class_name, blocks))
+        elif cls.get("methods"):
+            discarded.append(discard(out_file))
+    return discarded
 
 
 def _build_java_test_file(class_name: str, blocks: list[str]) -> str:

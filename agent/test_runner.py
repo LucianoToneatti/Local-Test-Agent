@@ -276,7 +276,13 @@ def _parse_jest_output(stdout: str) -> dict:
     Parsea el JSON de `jest --json` y devuelve {test_id: {status, traceback}}.
 
     Jest usa la clave 'assertionResults' (no 'testResults') para los tests
-    individuales dentro de cada suite.
+    individuales dentro de cada suite, y la ruta del archivo en 'name'
+    (versiones viejas usaban 'testFilePath').
+
+    test_id = '<ruta relativa al cwd>::<describe> > <titulo>'. Si un mismo
+    nombre completo se repite dentro del archivo, se agrega ' [2]', ' [3]'...
+    para que no se pisen. Cada entrada guarda tambien 'js_file' (ruta),
+    'js_titles' (describe... + titulo) y 'js_occurrence' (1, 2, ...).
     """
     json_start = stdout.find('{')
     if json_start == -1:
@@ -290,20 +296,33 @@ def _parse_jest_output(stdout: str) -> dict:
     cwd = Path.cwd()
 
     for suite in data.get("testResults", []):
-        abs_file = suite.get("testFilePath", "")
+        abs_file = suite.get("name") or suite.get("testFilePath", "")
         try:
             rel_path = str(Path(abs_file).relative_to(cwd))
         except ValueError:
             rel_path = abs_file
 
+        seen: dict[str, int] = {}
         for test in suite.get("assertionResults", []):
             title = test.get("title", "unknown")
+            titles = list(test.get("ancestorTitles") or []) + [title]
+            full_name = " > ".join(titles)
+            seen[full_name] = seen.get(full_name, 0) + 1
+            occurrence = seen[full_name]
             status_raw = test.get("status", "failed")
             status = "passed" if status_raw == "passed" else "failed"
             failure_msgs = test.get("failureMessages", [])
             traceback = "\n".join(failure_msgs) if failure_msgs else None
-            test_id = f"{rel_path}::{title}"
-            results[test_id] = {"status": status, "traceback": traceback}
+            test_id = f"{rel_path}::{full_name}"
+            if occurrence > 1:
+                test_id += f" [{occurrence}]"
+            results[test_id] = {
+                "status": status,
+                "traceback": traceback,
+                "js_file": rel_path,
+                "js_titles": titles,
+                "js_occurrence": occurrence,
+            }
 
     return results
 

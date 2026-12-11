@@ -2,14 +2,28 @@
 Generador de reporte de resultados de tests.
 
 Consume el dict final producido por autocorrector.autocorrect() y escribe
-reporte.md en la raiz del agente con un resumen de passed/failed/sin_resolver,
-tiempo total de ejecucion y cobertura de codigo (si esta disponible).
+un reporte con un resumen de passed/failed/sin_resolver, tiempo total de
+ejecucion y cobertura de codigo (si esta disponible).
+
+Cada corrida se guarda sin sobrescribir en
+reportes/<AAAA-MM-DD_HHMMSS>_<repo>_<proveedor>.md, y reporte.md (en la raiz
+del agente) queda como copia del ultimo.
 """
 
 import datetime
 import pathlib
+import re
 
 _OUTPUT_PATH = pathlib.Path(__file__).parent.parent / "reporte.md"
+_REPORTS_DIR = pathlib.Path(__file__).parent.parent / "reportes"
+
+# Texto que se muestra en el reporte para cada motivo de 'sin_resolver'.
+REASON_LABELS = {
+    "omitido_por_volumen": "fuera del tope de autocorrección (no se intentó)",
+    "import_error": "error de import (no se intentó)",
+    "intentos_agotados": "intentos agotados",
+    "no_localizable": "no se pudo localizar el test en el archivo (no se intentó)",
+}
 
 
 def generate(
@@ -17,9 +31,17 @@ def generate(
     repo_name: str,
     elapsed: float,
     coverage_pct: float | None = None,
-) -> None:
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    num_ctx: int | None = None,
+    initial_passed: int | None = None,
+    corrected: int | None = None,
+    discarded_files: list | None = None,
+    now: datetime.datetime | None = None,
+) -> pathlib.Path:
     """
-    Genera reporte.md en la raiz del agente con resumen de resultados.
+    Genera el reporte de la corrida y lo guarda en reportes/ y en reporte.md.
 
     Args:
         results: Dict final producido por autocorrector.autocorrect().
@@ -28,7 +50,17 @@ def generate(
         repo_name: Nombre del repositorio analizado (e.g. "examples").
         elapsed: Tiempo total de ejecucion en segundos.
         coverage_pct: Porcentaje de cobertura de codigo, o None si no disponible.
+        provider / model / num_ctx: Proveedor LLM, modelo y ventana de contexto usados.
+        initial_passed: Tests aprobados en la primera ejecucion (antes de autocorregir).
+        corrected: Tests que estaban fallidos y el autocorrector dejo aprobados.
+        discarded_files: Archivos de test generados que se descartaron por no
+                         contener ningun test. Lista de dicts {'file', 'reason'}.
+        now: Fecha/hora de la corrida (para tests); por defecto, la actual.
+
+    Returns:
+        Ruta del reporte guardado en reportes/.
     """
+    now = now or datetime.datetime.now()
     passed = sum(1 for v in results.values() if v["status"] == "passed")
     failed_items = [
         (tid, v) for tid, v in results.items() if v["status"] in ("failed", "error")
@@ -40,7 +72,7 @@ def generate(
         (tid, v) for tid, v in results.items() if v["status"] == "posible_bug"
     ]
 
-    fecha = datetime.date.today().isoformat()
+    fecha = now.strftime("%Y-%m-%d %H:%M:%S")
     total = len(results)
     cov_str = f"{coverage_pct:.0f}%" if coverage_pct is not None else "N/A"
 
@@ -48,6 +80,13 @@ def generate(
         f"# Reporte de tests — {repo_name}",
         "",
         f"**Fecha:** {fecha}",
+    ]
+    if provider or model:
+        model_line = f"**Proveedor:** {provider or '?'} — **Modelo:** {model or '?'}"
+        if num_ctx:
+            model_line += f" — **num_ctx:** {num_ctx}"
+        lines.append(model_line)
+    lines += [
         f"**Tiempo total:** {elapsed:.1f}s",
         f"**Cobertura:** {cov_str}",
         "",
@@ -63,6 +102,11 @@ def generate(
         "",
         f"**Total:** {total} tests",
     ]
+    if initial_passed is not None:
+        lines.append(
+            f"**Aprobados antes de la autocorrección:** {initial_passed} — "
+            f"**corregidos por el autocorrector:** {corrected or 0}"
+        )
 
     if failed_items:
         lines += [
@@ -90,7 +134,7 @@ def generate(
                     tb = attempts_list[0].get("traceback")
             last_line = _last_traceback_line(tb)
             lines.append(f"- `{tid}`")
-            lines.append(f"  ({n_attempts} intentos agotados)")
+            lines.append(f"  Motivo: {reason_label(v)} — intentos con el LLM: {n_attempts}")
             lines.append(f"  `{last_line}`")
 
     if possible_bug_items:
@@ -105,8 +149,37 @@ def generate(
             lines.append(f"- `{tid}`")
             lines.append(f"  Esperado: `{expected}` — Obtenido: `{actual}`")
 
+    if discarded_files:
+        lines += [
+            "",
+            "## Archivos de test descartados",
+            "",
+        ]
+        for item in discarded_files:
+            lines.append(f"- `{item['file']}`: {item['reason']}")
+
     content = "\n".join(lines) + "\n"
+    _REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    report_path = _REPORTS_DIR / report_filename(now, repo_name, provider)
+    report_path.write_text(content, encoding="utf-8")
     _OUTPUT_PATH.write_text(content, encoding="utf-8")
+    return report_path
+
+
+def report_filename(now: datetime.datetime, repo_name: str, provider: str | None) -> str:
+    """Nombre del reporte: <AAAA-MM-DD_HHMMSS>_<repo>_<proveedor>.md (sin caracteres raros)."""
+    def safe(text: str) -> str:
+        return re.sub(r"[^\w.-]+", "-", text).strip("-") or "x"
+    return f"{now.strftime('%Y-%m-%d_%H%M%S')}_{safe(repo_name)}_{safe(provider or 'sin-proveedor')}.md"
+
+
+def reason_label(info: dict) -> str:
+    """Texto legible del motivo por el que un test quedo sin resolver."""
+    reason = info.get("reason")
+    if reason is None:
+        # Compatibilidad: resultados sin 'reason' (version anterior del autocorrector).
+        reason = "intentos_agotados" if info.get("attempts") else "no_localizable"
+    return REASON_LABELS.get(reason, reason)
 
 
 def _last_traceback_line(traceback: str | None) -> str:

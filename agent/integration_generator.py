@@ -4,20 +4,21 @@ Generador de tests de integración para repositorios Python, JavaScript/TypeScri
 Recibe el dict producido por ast_extractor.extract(), detecta pares de módulos/clases
 relacionados, llama al LLM una vez por par y escribe los tests.
 
-Python: valida con ast.parse() y reintenta una vez si el código no es válido.
-JS/TS: valida presencia de bloques test/describe y reintenta una vez si no los hay.
+Python: valida que el código sea Python válido con al menos una función test_* y
+        reintenta una vez si no lo es.
+JS/TS: valida presencia de llamadas test()/it() y reintenta una vez si no las hay.
+Un archivo que termina sin ningún test se descarta (no se escribe) y se informa.
 Java: detecta pares por uso directo en el código fuente (no por imports), valida
       presencia de @Test y reintenta una vez. Escribe estructura Maven compatible.
 """
 
-import ast
 import re
 import shutil
 from pathlib import Path
 from typing import Optional
 
 from agent.llm_client import LLMClient
-from agent.test_generator import _compile_and_fix_java
+from agent.test_generator import _compile_and_fix_java, contains_tests, discard
 from prompts.prompt_builder import (
     IntegrationPromptTemplate,
     JavaIntegrationPromptTemplate,
@@ -36,7 +37,7 @@ _JAVA_INT_TEMPLATE = JavaIntegrationPromptTemplate()
 _JS_EXTENSIONS = {".js", ".ts", ".mjs"}
 
 
-def generate(repo_path: str, ast_result: dict, progress_callback=None, client=None) -> None:
+def generate(repo_path: str, ast_result: dict, progress_callback=None, client=None) -> list[dict]:
     """
     Genera tests de integración para todos los pares de módulos relacionados.
 
@@ -47,11 +48,16 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
         progress_callback: Callable opcional con firma (current, total, label).
                            Se llama despues de procesar cada par de modulos.
         client: Cliente LLM a usar. Si es None crea OllamaClient() por defecto.
+
+    Returns:
+        Lista de archivos descartados por no contener ningún test
+        ({'file', 'reason'}); esos archivos no se escriben.
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     if client is None:
         client = LLMClient()
     repo = Path(repo_path).expanduser().resolve()
+    discarded: list[dict] = []
 
     pairs = _find_pairs(ast_result)
     js_pairs = _find_js_pairs(ast_result)
@@ -65,7 +71,10 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
         stem_a = Path(a_path).stem
         stem_b = Path(b_path).stem
         out_file = OUTPUT_DIR / f"test_{stem_a}_{stem_b}.py"
-        out_file.write_text(code + "\n")
+        if contains_tests(code, "python"):
+            out_file.write_text(code + "\n")
+        else:
+            discarded.append(discard(out_file))
         if progress_callback:
             progress_callback(idx, total, f"{stem_a}+{stem_b}")
 
@@ -78,7 +87,10 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
         stem_a = Path(a_path).stem
         stem_b = Path(b_path).stem
         out_file = OUTPUT_DIR / f"{stem_a}_{stem_b}.test.js"
-        out_file.write_text(code + "\n")
+        if contains_tests(code, "javascript"):
+            out_file.write_text(code + "\n")
+        else:
+            discarded.append(discard(out_file))
         if progress_callback:
             progress_callback(idx, total, f"{stem_a}+{stem_b}")
 
@@ -92,7 +104,10 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
         code = _generate_java_pair_test(client, repo, a_path, b_path, ast_result)
         _JAVA_INT_TEST_DIR.mkdir(parents=True, exist_ok=True)
         out_file = _JAVA_INT_TEST_DIR / f"{class_a}{class_b}IntegrationTest.java"
-        out_file.write_text(code)
+        if contains_tests(code, "java"):
+            out_file.write_text(code)
+        else:
+            discarded.append(discard(out_file))
         if progress_callback:
             progress_callback(idx, total, f"{class_a}+{class_b}")
 
@@ -101,6 +116,8 @@ def generate(repo_path: str, ast_result: dict, progress_callback=None, client=No
         _write_java_integration_pom()
         if shutil.which("mvn"):
             _compile_and_fix_java(client, OUTPUT_DIR)
+
+    return discarded
 
 
 def _find_js_pairs(ast_result: dict) -> list[tuple[str, str]]:
@@ -183,12 +200,8 @@ def _generate_pair_test(
         )
         raw = client.generate(prompt.user, system=prompt.system)
         code = clean_response(raw)
-        try:
-            ast.parse(code)
+        if contains_tests(code, "python"):
             return code
-        except SyntaxError:
-            if attempt == 0:
-                continue
 
     return f"# ERROR: no se pudo generar test de integración para {stem_a}_{stem_b}"
 
@@ -246,10 +259,8 @@ def _generate_js_pair_test(
         )
         raw = client.generate(prompt.user, system=prompt.system)
         code = clean_response(raw, strip_imports=True, language="javascript")
-        if "test(" in code or "describe(" in code or "it(" in code:
+        if contains_tests(code, "javascript"):
             return header + "\n\n" + code
-        if attempt == 0:
-            continue
 
     return f"// ERROR: no se pudo generar test de integración para {stem_a}_{stem_b}"
 

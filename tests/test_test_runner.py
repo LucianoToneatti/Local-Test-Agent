@@ -535,3 +535,56 @@ def test_run_combines_pytest_and_jest_results(tmp_path, monkeypatch):
 
     assert any("js test" in k for k in results)
     assert any("test_py" in k for k in results)
+
+
+# ---------------------------------------------------------------------------
+# HU-21: ids JS con la ruta del archivo (clave 'name' del JSON real de Jest)
+# ---------------------------------------------------------------------------
+
+def _jest_json_real(suites: list[tuple[str, list[dict]]]) -> str:
+    """Formato real de `jest --json`: la ruta va en 'name' (no en 'testFilePath')."""
+    return json.dumps({"testResults": [
+        {"name": path, "status": "failed", "message": "", "assertionResults": tests}
+        for path, tests in suites
+    ]})
+
+
+def _t(title, status="passed", ancestors=()):
+    return {"title": title, "status": status, "ancestorTitles": list(ancestors),
+            "failureMessages": [] if status == "passed" else ["boom"]}
+
+
+def test_parse_jest_output_uses_name_key_for_path(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "tests_generados" / "unit" / "calc.test.js")
+    result = _parse_jest_output(_jest_json_real([(path, [_t("suma")])]))
+    assert list(result) == ["tests_generados/unit/calc.test.js::suma"]
+
+
+def test_parse_jest_output_same_title_in_two_files_does_not_collide(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    a = str(tmp_path / "unit" / "a.test.js")
+    b = str(tmp_path / "unit" / "b.test.js")
+    title = "should throw an error when the input array is empty"
+    result = _parse_jest_output(_jest_json_real([(a, [_t(title)]), (b, [_t(title, "failed")])]))
+    assert len(result) == 2
+    assert result[f"unit/b.test.js::{title}"]["status"] == "failed"
+
+
+def test_parse_jest_output_includes_describe_titles(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "x.test.js")
+    result = _parse_jest_output(_jest_json_real([(path, [_t("ok", ancestors=["Calc", "suma"])])]))
+    test_id = "x.test.js::Calc > suma > ok"
+    assert test_id in result
+    assert result[test_id]["js_titles"] == ["Calc", "suma", "ok"]
+    assert result[test_id]["js_file"] == "x.test.js"
+
+
+def test_parse_jest_output_repeated_name_in_same_file_gets_suffix(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "x.test.js")
+    result = _parse_jest_output(_jest_json_real([(path, [_t("dup"), _t("dup", "failed"), _t("dup")])]))
+    assert list(result) == ["x.test.js::dup", "x.test.js::dup [2]", "x.test.js::dup [3]"]
+    assert result["x.test.js::dup [2]"]["status"] == "failed"
+    assert result["x.test.js::dup [2]"]["js_occurrence"] == 2

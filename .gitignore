@@ -75,3 +75,6 @@ examples_py_simple/
 examples_js_simple/
 examples_java_simple/
 examples_library_en/
+
+# Reportes por corrida (HU-21)
+reportes/

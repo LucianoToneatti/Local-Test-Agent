@@ -637,3 +637,31 @@ def test_generate_no_java_pairs_no_pom(tmp_path):
          patch("agent.integration_generator.LLMClient"):
         generate(str(repo), ast_result)
     assert not (out_dir / "pom.xml").exists()
+
+
+# ---------------------------------------------------------------------------
+# HU-21: integración Python que no contiene tests (caso real de la validación)
+# ---------------------------------------------------------------------------
+
+_REIMPL = "def promedio(v):\n    return sum(v) / len(v)\n"
+
+
+def test_generate_pair_rejects_reimplementation_without_tests(tmp_repo):
+    ast_result = _make_ast_result({"a.py": {"imports": ["b.py"]}, "b.py": {"imports": []}})
+    client = MagicMock()
+    client.generate.return_value = _REIMPL
+    result = _generate_pair_test(client, tmp_repo, "a.py", "b.py", ast_result)
+    assert result.startswith("# ERROR")
+    assert client.generate.call_count == 2
+
+
+def test_generate_discards_integration_file_without_tests(tmp_repo, tmp_path, monkeypatch):
+    import agent.integration_generator as ig
+    out = tmp_path / "out_int"
+    monkeypatch.setattr(ig, "OUTPUT_DIR", out)
+    ast_result = _make_ast_result({"a.py": {"imports": ["b.py"]}, "b.py": {"imports": []}})
+    client = MagicMock()
+    client.generate.return_value = _REIMPL
+    discarded = ig.generate(str(tmp_repo), ast_result, client=client)
+    assert discarded == [{"file": str(out / "test_a_b.py"), "reason": "no contiene ningún test"}]
+    assert not (out / "test_a_b.py").exists()

@@ -7,6 +7,7 @@ Uso:
 
 import argparse
 import pathlib
+import shutil
 import sys
 import time
 
@@ -24,6 +25,16 @@ from agent.llm_client import (
 from agent.repo_explorer import explore
 from agent.test_generator import generate as generate_unit
 from agent.test_runner import run as run_tests
+
+
+_AGENT_ROOT = pathlib.Path(__file__).parent
+_TESTS_DIR = _AGENT_ROOT / "tests_generados"
+
+
+def _clean_previous_run(tests_dir: pathlib.Path = _TESTS_DIR) -> None:
+    """Borra tests_generados/ de la corrida anterior para no mezclar tests entre corridas."""
+    if tests_dir.name == "tests_generados" and tests_dir.is_dir():
+        shutil.rmtree(tests_dir)
 
 
 def main() -> None:
@@ -82,21 +93,25 @@ def main() -> None:
             print(f"    Ejecuta: ollama serve && ollama pull {client.model}")
         sys.exit(1)
 
+    _clean_previous_run()
+
     terminal_ui.print_step(f"Analizando repositorio '{repo.name}'...")
     ast_result = extract(explore(str(repo)), str(repo))
 
     total_files = len(ast_result)
     terminal_ui.print_step(f"Generando tests unitarios ({total_files} archivo(s))...")
-    generate_unit(str(repo), ast_result, progress_callback=terminal_ui.print_progress, client=client)
+    discarded = list(generate_unit(str(repo), ast_result, progress_callback=terminal_ui.print_progress, client=client) or [])
     terminal_ui.print_ok("tests_generados/unit/\n")
 
     terminal_ui.print_step("Generando tests de integracion...")
-    generate_integration(str(repo), ast_result, progress_callback=terminal_ui.print_progress, client=client)
+    discarded += generate_integration(str(repo), ast_result, progress_callback=terminal_ui.print_progress, client=client) or []
     terminal_ui.print_ok("tests_generados/integration/\n")
 
     terminal_ui.print_step("Ejecutando tests generados...")
-    tests_dir = str(pathlib.Path(__file__).parent / "tests_generados")
+    tests_dir = str(_TESTS_DIR)
     results, coverage_pct = run_tests(tests_dir, str(repo))
+    initial_passed = sum(1 for v in results.values() if v["status"] == "passed")
+    corrected = 0
 
     if results:
         passed = sum(1 for v in results.values() if v["status"] == "passed")
@@ -109,11 +124,11 @@ def main() -> None:
         if failed > 0:
             terminal_ui.print_step(f"Autocorrigiendo {failed} test(s) fallido(s) (hasta 3 intentos)...")
             final = autocorrect(results, str(repo), client=client)
-            resolved = sum(1 for v in final.values() if v["status"] == "passed")
+            corrected = _count_corrected(results, final)
             unresolved = sum(1 for v in final.values() if v["status"] == "sin_resolver")
             bugs = sum(1 for v in final.values() if v["status"] == "posible_bug")
             terminal_ui.print_ok(
-                f"Autocorreccion: {resolved} resuelto(s), {unresolved} sin resolver, {bugs} posible(s) bug\n"
+                f"Autocorreccion: {corrected} resuelto(s), {unresolved} sin resolver, {bugs} posible(s) bug\n"
             )
         else:
             final = results
@@ -124,8 +139,13 @@ def main() -> None:
     elapsed = time.time() - start
 
     terminal_ui.print_step("Generando reporte...")
-    report_generator.generate(final, repo.name, elapsed, coverage_pct=coverage_pct)
-    terminal_ui.print_ok("Reporte generado: reporte.md")
+    report_path = report_generator.generate(
+        final, repo.name, elapsed, coverage_pct=coverage_pct,
+        provider=args.provider, model=client.model, num_ctx=client.num_ctx,
+        initial_passed=initial_passed, corrected=corrected,
+        discarded_files=discarded,
+    )
+    terminal_ui.print_ok(f"Reporte generado: {report_path} (copia en reporte.md)")
     terminal_ui.print_report_preview(final)
 
     passed_final = sum(1 for v in final.values() if v["status"] == "passed")
@@ -135,6 +155,14 @@ def main() -> None:
     terminal_ui.print_summary(
         passed_final, failed_final, unresolved_final, elapsed, coverage_pct,
         possible_bugs=possible_bugs_final,
+    )
+
+
+def _count_corrected(before: dict, after: dict) -> int:
+    """Tests que fallaban en la primera ejecucion y quedaron aprobados tras autocorregir."""
+    return sum(
+        1 for tid, info in before.items()
+        if info["status"] in ("failed", "error") and after.get(tid, {}).get("status") == "passed"
     )
 
 
