@@ -23,7 +23,8 @@ Automatic unit and integration test generation agent for **Python, JavaScript/Ty
        ↓
 3. RUN         Runs pytest / Jest / Maven and shows results in real time
        ↓
-4. FIX         Resends failing tests to the LLM with the traceback (up to 3 attempts)
+4. FIX         Resends each failing test (Python, JS/TS or Java) to the LLM with its latest
+               traceback (up to 3 attempts); rejects fixes that change the test's oracle
        ↓
 5. REPORT      Writes reportes/<date_time>_<repo>_<provider>.md (and reporte.md, a copy of the latest)
 ```
@@ -35,8 +36,10 @@ Automatic unit and integration test generation agent for **Python, JavaScript/Ty
 - **Multi-language:** Python (pytest), JavaScript/TypeScript (Jest), Java (JUnit 5 + Maven)
 - **Local-first:** runs with Ollama on your machine, without exposing code to external services
 - **Optional cloud:** Groq support with the same commands, much faster
-- **Auto-fix:** failing tests are resent to the LLM with the traceback; up to 3 attempts per test
-- **Bug diagnosis:** distinguishes between a fixable test error and a possible real bug in the code. A failure is a *possible bug* (not sent to the LLM) when it shows a concrete expected-vs-actual mismatch: pytest `assert A == B` or `assert <literal> is <literal>` (e.g. `assert False is True`), JUnit `expected: <X> but was: <Y>`, or Jest `Expected: X / Received: Y`. Import errors (`ModuleNotFoundError`/`ImportError`, Jest `Cannot find module`, including test files that fail to load) are reported as such without calling the LLM.
+- **Test generation from the specification:** the generation prompt asks for expected values derived from the function's name, docstring/comments and domain, not from its implementation, so a bug in the code is not copied into the test.
+- **Auto-fix (Python, JavaScript/TypeScript, Java):** each failing test is resent to the LLM with the most recent traceback, up to 3 attempts. Only that block is replaced (pytest function, Jest `test()`/`it()` inside its `describe()`s, or JUnit `@Test` method) and only that test is re-run (`pytest <id>`, `npx jest -t`, `mvn test -Dtest=Suite#method`). If the attempts run out, the original block is restored. If a fix solves the error and the test then fails on a value mismatch, the fix is kept and the test is reported as a possible bug.
+- **Oracle protection:** a fix is rejected at the first attempt, the original block is restored and the test is reported as a *possible bug* (showing the original assertion and the model's proposal) if it changes an expected value, an input, a tolerance or an expected exception, deletes an assertion, throws the expected exception itself (`throw`/`raise` added to the test), or redefines the function under test inside the test. Values are compared normalized (`120 == 120.0`, `'a' == "a"`).
+- **Bug diagnosis:** distinguishes between a fixable test error and a possible real bug in the code. A failure is a *possible bug* (not sent to the LLM) when it shows a concrete expected-vs-actual mismatch: pytest `assert A == B` or `assert <literal> is <literal>` (e.g. `assert False is True`), JUnit `expected: <X> but was: <Y>` (including `assertTrue`/`assertFalse`), Jest `Expected: X / Received: Y`, or a truthiness assertion on a computed value (pytest `assert f(x)` / `assert not f(x)`, Jest `toBeTruthy()` / `toBeFalsy()`). Import errors (`ModuleNotFoundError`/`ImportError`, Jest `Cannot find module`, including test files that fail to load) are reported as such without calling the LLM.
 - **Coverage:** Python (pytest-cov), JavaScript/TypeScript (Jest V8), Java (JaCoCo 0.8.13)
 
 ---
@@ -339,7 +342,7 @@ The agent deletes `tests_generados/` at the start of each run, writes the new te
 - JavaScript/TypeScript: `tests_generados/integration/<a>_<b>.test.js`
 - Java: `tests_generados/integration/src/test/java/<A><B>IntegrationTest.java`
 
-**Report:** date, provider and model, duration, coverage, summary table, tests passed before autocorrection and tests fixed by it, failed tests, unresolved tests with their reason (outside the autocorrection cap, import error, attempts exhausted, test not locatable) and real number of LLM attempts, detected possible bugs, and generated test files discarded because they contained no tests.
+**Report:** date, provider and model, duration, coverage, summary table, tests passed before autocorrection and tests fixed by it, failed tests, unresolved tests with their reason (outside the autocorrection cap, import error, attempts exhausted, test not locatable) and real number of LLM attempts, detected possible bugs (with the original assertion and the rejected proposal when the oracle protection fired), and generated test files discarded because they contained no tests.
 
 ---
 
@@ -349,7 +352,10 @@ The agent deletes `tests_generados/` at the start of each run, writes the new te
 Local-Test-Agent/
 ├── agent/
 │   ├── ast_extractor.py         # Function and class extraction (Python AST, JS/Java regex)
-│   ├── autocorrector.py         # Auto-fix and possible-bug diagnosis
+│   ├── autocorrector.py         # Auto-fix loop, possible-bug diagnosis, Python adapter
+│   ├── code_scanner.py          # Lexical scanner for JS test()/it() blocks and Java methods
+│   ├── correction_targets.py    # Auto-fix adapters for Jest and JUnit (locate, replace, re-run)
+│   ├── oracles.py               # Oracle extraction and comparison (oracle protection)
 │   ├── integration_generator.py # Integration tests (Python, JS/TS, Java)
 │   ├── llm_client.py            # HTTP clients for Ollama and Groq
 │   ├── report_generator.py      # Writes reporte.md
@@ -378,6 +384,7 @@ Local-Test-Agent/
 - **Local model runtime:** the agent calls the LLM once per function/method. A repo with 50 functions can take 20-40 minutes without a dedicated GPU. With Groq, the same repo takes ~5 minutes (subject to rate limits).
 - **Test quality:** tests are generated by an LLM and may contain logical errors. Review them before incorporating them into a CI pipeline.
 - **Java coverage with compilation errors:** if the Java tests don't compile, JaCoCo doesn't generate the report and coverage is shown as N/A.
+- **Oracle protection is conservative:** any change to an expected value, input, tolerance or expected exception is rejected, even when the generated oracle was the wrong one (e.g. a test that expects an exception the specification never mentions). Those tests show up as possible bugs and must be reviewed.
 - **Generated tests are not version-controlled:** `tests_generados/` is in `.gitignore`. Each run overwrites the previous tests.
 - **Repos without external dependencies:** the agent is designed for repositories that use only the language's standard library. If the source code imports external libraries (such as `requests`, `pandas`, `express`, `Spring`, etc.), the generated tests will fail because those dependencies won't be available in the test execution environment.
 

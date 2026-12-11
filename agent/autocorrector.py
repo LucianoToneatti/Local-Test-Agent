@@ -57,6 +57,19 @@ _ASSERT_VALUE_PATTERNS = [
     (re.compile(r'AssertionError:\s*(.+?)\s*!=\s*(.+)', re.IGNORECASE), "expected_first"),
 ]
 
+# Forma de veracidad (HU-19): el valor calculado es falsy/truthy y el test esperaba lo contrario.
+#   pytest: "E       assert False" + "E        +  where False = es_bisiesto(2000)"
+#   pytest: "E       assert not True" + "E        +  where True = f(1)"
+#   Jest:   "expect(received).toBeTruthy()" ... "Received: false"
+# (JUnit assertTrue ya da "expected: <true> but was: <false>".)
+_TRUTHINESS_PATTERNS = [
+    (re.compile(r'^E\s+assert\s+(False|None|0|\'\'|""|\[\]|\{\})\s*\n(?:E.*\n)*?E\s+\+\s+where\s+\1\s+=\s+\S',
+                re.MULTILINE), "True"),
+    (re.compile(r'^E\s+assert\s+not\s+(\S.*?)\s*\n(?:E.*\n)*?E\s+\+\s+where\s+\1\s+=\s+\S', re.MULTILINE), "False"),
+    (re.compile(r'expect\(received\)\.toBeTruthy\(\)\s*\n(?:\s*\n)*\s*Received:\s*(\S.*?)\s*$', re.MULTILINE), "truthy"),
+    (re.compile(r'expect\(received\)\.toBeFalsy\(\)\s*\n(?:\s*\n)*\s*Received:\s*(\S.*?)\s*$', re.MULTILINE), "falsy"),
+]
+
 # pytest explica de dónde sale cada valor: "+  where 4 = restar(-1, -5)"
 _PYTEST_WHERE_PAT = re.compile(r'^E?\s*\+\s*where\s+(.+?)\s+=\s+\S', re.MULTILINE)
 # Línea fuente del assert que falló: ">       assert restar(-1, -5) == -4"
@@ -68,9 +81,11 @@ REASON_IMPORT = "import_error"
 REASON_EXHAUSTED = "intentos_agotados"
 REASON_NOT_LOCATED = "no_localizable"
 REASON_ORACLE_CHANGED = "valor_esperado_modificado"
+REASON_BUG_AFTER_FIX = "bug_tras_correccion"
+REASON_DISABLED = "autocorreccion_desactivada"
 
 
-def autocorrect(results: dict, repo_path: str, client=None) -> dict:
+def autocorrect(results: dict, repo_path: str, client=None, enabled: bool = True) -> dict:
     """
     Clasifica y corrige tests fallidos hasta 3 intentos por test_id.
 
@@ -79,6 +94,9 @@ def autocorrect(results: dict, repo_path: str, client=None) -> dict:
                  Formato: {test_id: {'status': str, 'traceback': str|None}}
         repo_path: Ruta al repositorio analizado.
         client: Cliente LLM a usar. Si es None crea OllamaClient() por defecto.
+        enabled: False con --sin-autocorreccion (HU-24): se clasifica igual (import /
+                 posible bug, sin LLM) y el resto queda 'sin_resolver' con motivo
+                 'autocorreccion_desactivada'. No se llama al LLM ni se toca ningún test.
 
     Returns:
         Dict con mismo formato que results. Posibles status finales:
@@ -93,7 +111,7 @@ def autocorrect(results: dict, repo_path: str, client=None) -> dict:
     corregible) y recién después se aplica el tope de _MAX_AUTOCORRECT, solo
     sobre los corregibles. Los de import y los posibles bugs no ocupan lugar.
     """
-    if client is None:
+    if client is None and enabled:
         client = LLMClient()
     final = dict(results)
 
@@ -112,6 +130,16 @@ def autocorrect(results: dict, repo_path: str, client=None) -> dict:
             final[test_id] = _mark_as_possible_bug(info)
         else:
             correctable.append(test_id)
+
+    if not enabled:
+        for test_id in correctable:
+            final[test_id] = {
+                "status": "sin_resolver",
+                "traceback": results[test_id].get("traceback"),
+                "reason": REASON_DISABLED,
+                "attempts": [],
+            }
+        return final
 
     for test_id in correctable[_MAX_AUTOCORRECT:]:
         final[test_id] = {
@@ -153,7 +181,7 @@ def _classify_error(traceback: str | None) -> str:
         return "corregible"
     has_assert = "AssertionError" in traceback
     has_junit = bool(_JUNIT_ASSERT_PAT.search(traceback))
-    has_jest = bool(_JEST_EXPECTED_RECEIVED.search(traceback))
+    has_jest = bool(_JEST_EXPECTED_RECEIVED.search(traceback)) or "expect(received).toBe" in traceback
     if not has_assert and not has_junit and not has_jest:
         return "corregible"
     expected, actual = _extract_assert_values(traceback)
@@ -167,6 +195,10 @@ def _extract_assert_values(traceback: str) -> tuple[str | None, str | None]:
     Intenta extraer (expected, actual) de un traceback con AssertionError.
     Retorna (None, None) si no encuentra el patrón.
     """
+    for pattern, expected in _TRUTHINESS_PATTERNS:
+        m = pattern.search(traceback)
+        if m:
+            return expected, m.group(1).strip()
     for pattern, order in _ASSERT_VALUE_PATTERNS:
         m = pattern.search(traceback)
         if not m:
@@ -228,7 +260,9 @@ def _correct_test(client: LLMClient, test_id: str, info: dict, repo_path: str) -
     Protección de oráculos: si la corrección cambia un valor esperado, una entrada,
     una tolerancia o una excepción esperada del test ORIGINAL (o borra la aserción),
     se rechaza en el acto, no se toca el archivo y el test queda 'posible_bug' con
-    motivo 'valor_esperado_modificado'. Si se agotan los intentos, se restaura el
+    motivo 'valor_esperado_modificado'. Si tras una corrección el test falla por
+    valor (esperado != obtenido), se conserva la corrección y queda 'posible_bug'
+    con motivo 'bug_tras_correccion'. Si se agotan los intentos, se restaura el
     bloque original.
     """
     attempts = []
@@ -280,6 +314,19 @@ def _correct_test(client: LLMClient, test_id: str, info: dict, repo_path: str) -
         status, new_traceback = target.rerun()
         if status == "passed":
             return {"status": "passed", "traceback": None, "attempts": attempts}
+        if _classify_error(new_traceback) == "posible_bug":
+            # La corrección arregló el error (p. ej. ReferenceError) sin tocar los oráculos
+            # y ahora el test falla por valor: misma regla que en la clasificación inicial.
+            # Se conserva la corrección y no se le vuelve a pedir nada al LLM.
+            expected, actual = _extract_assert_values(new_traceback)
+            return {
+                "status": "posible_bug",
+                "traceback": new_traceback,
+                "reason": REASON_BUG_AFTER_FIX,
+                "expected": expected,
+                "actual": actual,
+                "attempts": attempts,
+            }
         traceback = new_traceback or traceback
         current = corrected_code
 
@@ -301,7 +348,8 @@ def _target_for(test_id: str, info: dict):
         return PythonTarget.from_result(test_id)
     if suffix in (".js", ".ts") or "js_titles" in info:
         return JsTarget.from_result(test_id, info)
-    if "::" in test_id and not suffix:
+    # Java: 'paquete.Suite::metodo' (el "sufijo" de Path sería '.Suite', no una extensión)
+    if "::" in test_id and suffix not in (".py", ".js", ".ts", ".mjs", ".cjs"):
         return JavaTarget.from_result(test_id, info)
     return None
 

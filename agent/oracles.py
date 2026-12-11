@@ -63,6 +63,12 @@ def find_violation(original: str, corrected: str, language: str) -> tuple[str, s
     """
     before = extract_oracles(original, language)
     after = extract_oracles(corrected, language)
+    shadowed = _shadowed_callee(before, original, corrected, language)
+    if shadowed is not None:
+        name, line = shadowed
+        anchor = next((o.text for o in before if re.search(r"\b" + re.escape(name) + r"\s*\(", o.text)),
+                      before[0].text)
+        return anchor, f"(el test redefine la función bajo prueba '{name}') {line}"
     available = Counter(o.key for o in after)
     unmatched_after = list(after)
     for o in before:
@@ -74,7 +80,98 @@ def find_violation(original: str, corrected: str, language: str) -> tuple[str, s
                     break
             continue
         return o.text, _closest(o, unmatched_after)
+    added = _added_throw(original, corrected, language)
+    if added is not None:
+        anchor = before[0].text if before else "(sin aserciones)"
+        return anchor, f"(el test lanza la excepción por su cuenta) {added}"
     return None
+
+
+_NOT_CALLEES = {
+    "assert", "expect", "pytest", "approx", "raises", "isinstance", "len", "str", "int", "float",
+    "list", "dict", "set", "tuple", "sorted", "round", "abs", "not", "Math", "String", "Number",
+    "Boolean", "Array", "Object", "JSON",
+}
+
+
+def _shadowed_callee(before: list, original: str, corrected: str, language: str):
+    """
+    Si la corrección define localmente (def / function / const / asignación) una función que
+    las aserciones del original llaman, devuelve (nombre, línea). Es otra forma de vaciar el
+    oráculo: el test deja de probar el código real (visto con Groq: el modelo reescribió
+    es_bisiesto() dentro del test, con la regla del 400, y el test pasó).
+    """
+    if language == "python":
+        defs = r"^\s*(?:async\s+)?def\s+{n}\b|^\s*{n}\s*(?::[^=]*)?=(?!=)|\bas\s+{n}\b"
+    elif language == "javascript":
+        defs = r"\bfunction\s+{n}\b|\b(?:const|let|var)\s+{n}\s*=|(?<![\w$.=!<>]){n}\s*=(?![=>])"
+    else:
+        return None
+    callees = set()
+    for o in before:
+        callees.update(re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(", o.text))
+    callees -= _NOT_CALLEES
+    for name in sorted(callees):
+        pat = re.compile(defs.format(n=re.escape(name)))
+        orig_hits = sum(1 for l in _code_lines(original, language) if pat.search(l))
+        new_lines = [l for l in _code_lines(corrected, language) if pat.search(l)]
+        if len(new_lines) > orig_hits:
+            raw = [l.strip() for l in corrected.splitlines() if pat.search(l)]
+            return name, (raw[0] if raw else new_lines[0].strip())
+    return None
+
+
+def _code_lines(code: str, language: str) -> list[str]:
+    """Líneas de código sin strings ni comentarios (para buscar throw/raise)."""
+    if language == "python":
+        try:
+            import io
+            import tokenize
+            out, buf, last = [], [], None
+            for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+                if tok.type in (tokenize.STRING, tokenize.COMMENT):
+                    continue
+                if tok.type in (tokenize.NEWLINE, tokenize.NL):
+                    out.append(" ".join(buf)); buf = []
+                elif tok.string.strip():
+                    buf.append(tok.string)
+            out.append(" ".join(buf))
+            return out
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            return code.splitlines()
+    chars, i = [], 0
+    while i < len(code):
+        j = skip_non_code(code, i, language)
+        if j != i:
+            chars.append("\n" * code.count("\n", i, j))
+            i = j
+            continue
+        chars.append(code[i])
+        i += 1
+    return "".join(chars).splitlines()
+
+
+_THROW_PAT = {
+    "python": re.compile(r"(?<![\w.])raise\b"),
+    "javascript": re.compile(r"(?<![\w$.])throw\b"),
+    "java": re.compile(r"(?<![\w$.])throw\b"),
+}
+
+
+def _added_throw(original: str, corrected: str, language: str) -> str | None:
+    """
+    Si la corrección agrega un throw/raise que el original no tenía, devuelve esa línea.
+    Es la forma tautológica de "arreglar" un test que espera una excepción:
+    expect(() => { f(x); throw new TypeError(); }).toThrow(TypeError).
+    """
+    pat = _THROW_PAT.get(language)
+    if pat is None:
+        return None
+    count = lambda code: sum(len(pat.findall(l)) for l in _code_lines(code, language))
+    if count(corrected) <= count(original):
+        return None
+    lines = [l.strip() for l in corrected.splitlines() if pat.search(l)]
+    return lines[0] if lines else "throw"
 
 
 def _closest(o: Oracle, candidates: list[Oracle]) -> str:
@@ -144,6 +241,8 @@ def _c_inputs(subject: str, env: dict, language: str, _depth: int = 0) -> tuple:
     exprs = env.get("__exprs__", {})
     for m in re.finditer(r"""[A-Za-z_$][\w$]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[+-]?\d[\w.]*""", subject):
         tok = m.group(0)
+        if subject[m.end():m.end() + 1] == "." and re.match(r"[A-Za-z_$]", tok):
+            continue  # receptor de un método (obj.f(2020)): no es una entrada
         if tok in exprs and _depth < 3:
             values.extend(_c_inputs(exprs[tok], env, language, _depth + 1))
         elif tok in env:

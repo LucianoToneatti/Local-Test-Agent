@@ -565,3 +565,60 @@ def test_pytest_is_none_is_possible_bug():
 
 def test_pytest_is_literal_inline_format():
     assert _classify_error("AssertionError: assert False is True") == "posible_bug"
+
+
+# ---------------------------------------------------------------------------
+# Forma de veracidad (HU-19): assert f(x) / toBeTruthy() / assertTrue(...)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("tb,expected,actual", [
+    (">       assert es_bisiesto(2000)\nE       assert False\nE        +  where False = es_bisiesto(2000)\n\ntest_c.py:25: AssertionError",
+     "True", "False"),
+    (">       assert not f(1)\nE       assert not True\nE        +  where True = f(1)\n\ntest_c.py:8: AssertionError", "False", "True"),
+    ("expect(received).toBeTruthy()\n\nReceived: false", "truthy", "false"),
+    ("expect(received).toBeFalsy()\n\nReceived: 1", "falsy", "1"),
+    ("org.opentest4j.AssertionFailedError: expected: <true> but was: <false>", "true", "false"),
+])
+def test_truthiness_failures_are_possible_bugs(tb, expected, actual):
+    assert _classify_error(tb) == "posible_bug"
+    assert _extract_assert_values(tb) == (expected, actual)
+
+
+def test_literal_assert_false_is_not_a_possible_bug():
+    # 'assert False' escrito a mano (sin '+ where') no compara un valor calculado
+    assert _classify_error("E       assert False\nAssertionError") == "corregible"
+
+
+# ---------------------------------------------------------------------------
+# HU-24: --sin-autocorreccion
+# ---------------------------------------------------------------------------
+
+def test_autocorrect_disabled_classifies_without_llm(tmp_path):
+    f = _make_test_file(tmp_path, "def test_suma():\n    assert sumar(1, 1) == 2\n")
+    results = {
+        "ok": {"status": "passed", "traceback": None},
+        "imp": {"status": "error", "traceback": "ModuleNotFoundError: No module named 'x'"},
+        "bug": {"status": "failed", "traceback": "E       assert 3 == 2\nAssertionError"},
+        f"{f}::test_suma": {"status": "failed", "traceback": "NameError: name 'sumar' is not defined"},
+    }
+    client = MagicMock()
+    with patch("agent.autocorrector.LLMClient") as MockLLM, \
+         patch("agent.autocorrector.subprocess.run") as run:
+        final = autocorrect(results, str(tmp_path), client=client, enabled=False)
+        final_no_client = autocorrect(results, str(tmp_path), enabled=False)
+    client.generate.assert_not_called()
+    MockLLM.assert_not_called()
+    run.assert_not_called()
+    assert final_no_client == final
+    assert final["ok"]["status"] == "passed"
+    assert final["imp"]["reason"] == "import_error"
+    assert final["bug"]["status"] == "posible_bug"
+    t = final[f"{f}::test_suma"]
+    assert (t["status"], t["reason"], t["attempts"]) == ("sin_resolver", "autocorreccion_desactivada", [])
+    assert f.read_text() == "def test_suma():\n    assert sumar(1, 1) == 2\n"
+
+
+def test_autocorrect_disabled_has_no_cap(tmp_path):
+    results = {f"x{i}": {"status": "failed", "traceback": "NameError"} for i in range(40)}
+    final = autocorrect(results, str(tmp_path), client=MagicMock(), enabled=False)
+    assert {v["reason"] for v in final.values()} == {"autocorreccion_desactivada"}

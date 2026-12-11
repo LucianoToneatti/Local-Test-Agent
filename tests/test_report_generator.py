@@ -416,3 +416,29 @@ def test_last_traceback_line_jest_suite_failed_to_run():
 def test_last_traceback_line_python_unchanged():
     tb = "E       assert 4 == 5\n\ntests/test_x.py:3: AssertionError"
     assert _last_traceback_line(tb) == "tests/test_x.py:3: AssertionError"
+
+
+def test_possible_bug_lines_oracle_and_bug_after_fix():
+    guard = {"status": "posible_bug", "reason": "valor_esperado_modificado", "attempts": [{}],
+             "original_assertion": "expect(f(5)).toBe(120)", "proposed_assertion": "expect(f(5)).toBe(24)"}
+    lines = rg.possible_bug_lines(guard)
+    assert any("intentó cambiar el valor esperado" in l and "intento 1" in l for l in lines)
+    assert "Aserción original: `expect(f(5)).toBe(120)`" in lines
+    after = {"status": "posible_bug", "reason": "bug_tras_correccion", "attempts": [{}, {}],
+             "expected": "120", "actual": "24"}
+    lines = rg.possible_bug_lines(after)
+    assert lines[0] == "Esperado: `120` — Obtenido: `24`"
+    assert "se conserva la corrección" in lines[1] and "intento 2" in lines[1]
+
+
+def test_report_sin_autocorreccion(tmp_path, monkeypatch):
+    monkeypatch.setattr(rg, "_REPORTS_DIR", tmp_path / "reportes")
+    monkeypatch.chdir(tmp_path)
+    results = {"t::b": {"status": "sin_resolver", "traceback": "NameError: x",
+                        "reason": "autocorreccion_desactivada", "attempts": []}}
+    path = rg.generate(results, "repo", 1.0, provider="groq", model="m",
+                       initial_passed=0, corrected=0, autocorrection=False)
+    text = pathlib.Path(path).read_text()
+    assert "**Autocorrección:** desactivada" in text
+    assert "corregidos por el autocorrector" not in text
+    assert "Motivo: autocorrección desactivada (no se intentó) — intentos con el LLM: 0" in text

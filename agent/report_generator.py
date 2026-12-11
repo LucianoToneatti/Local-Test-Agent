@@ -24,6 +24,8 @@ REASON_LABELS = {
     "intentos_agotados": "intentos agotados",
     "no_localizable": "no se pudo localizar el test en el archivo (no se intentó)",
     "valor_esperado_modificado": "el modelo intentó cambiar el valor esperado",
+    "autocorreccion_desactivada": "autocorrección desactivada (no se intentó)",
+    "bug_tras_correccion": "la corrección arregló el error y el test ahora falla por valor (se conserva la corrección)",
 }
 
 
@@ -40,6 +42,7 @@ def generate(
     corrected: int | None = None,
     discarded_files: list | None = None,
     now: datetime.datetime | None = None,
+    autocorrection: bool = True,
 ) -> pathlib.Path:
     """
     Genera el reporte de la corrida y lo guarda en reportes/ y en reporte.md.
@@ -57,6 +60,7 @@ def generate(
         discarded_files: Archivos de test generados que se descartaron por no
                          contener ningun test. Lista de dicts {'file', 'reason'}.
         now: Fecha/hora de la corrida (para tests); por defecto, la actual.
+        autocorrection: False si se corrió con --sin-autocorreccion (HU-24).
 
     Returns:
         Ruta del reporte guardado en reportes/.
@@ -103,7 +107,12 @@ def generate(
         "",
         f"**Total:** {total} tests",
     ]
-    if initial_passed is not None:
+    if not autocorrection:
+        lines.append(
+            "**Autocorrección:** desactivada (`--sin-autocorreccion`): los fallidos se "
+            "clasificaron sin LLM y los corregibles quedaron sin resolver."
+        )
+    elif initial_passed is not None:
         lines.append(
             f"**Aprobados antes de la autocorrección:** {initial_passed} — "
             f"**corregidos por el autocorrector:** {corrected or 0}"
@@ -182,6 +191,8 @@ def possible_bug_lines(info: dict) -> list[str]:
                      f"intento {len(info.get('attempts', []))})")
         lines.append(f"Aserción original: `{info.get('original_assertion')}`")
         lines.append(f"Propuesta del modelo: `{info.get('proposed_assertion')}`")
+    elif info.get("reason") == "bug_tras_correccion":
+        lines.append(f"Motivo: {REASON_LABELS['bug_tras_correccion']}, intento {len(info.get('attempts', []))}")
     return lines
 
 
